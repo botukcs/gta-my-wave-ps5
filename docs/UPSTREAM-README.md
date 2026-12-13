@@ -1,3 +1,5 @@
+> **Архив GTA6-FM.** Ниже приведён оригинальный README проекта [mastersword64/GTA6-FM](https://github.com/mastersword64/GTA6-FM/tree/a236d2cdf124d39331dab0b82c4984862437e719). Для установки и управления GTA My Wave используйте [инструкцию этого проекта](../README.md).
+
 <p align="center">
   <img src="https://img.shields.io/badge/PS5-Jailbreak_6.02-blue?style=for-the-badge&logo=playstation&logoColor=white" alt="PS5 Jailbreak">
   <img src="https://img.shields.io/badge/GTA_VI-Custom_Radio-orange?style=for-the-badge" alt="GTA VI">

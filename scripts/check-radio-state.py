@@ -16,11 +16,13 @@ with tempfile.TemporaryDirectory() as work:
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
-enum { OBJ_RVA=0, O_VEH=8, O_CUR=16, O_RADIO_ON=24, E_ON=32, REQV=40, REQP=48 };
+enum { ST_ASSET=872, AS_OFF=1792, OBJ_RVA=0, O_VEH=8, O_CUR=16, O_RADIO_ON=24, E_ON=32, REQV=40, REQP=48 };
 static int g_pid=1, g_offcave_installed;
 static uint64_t g_obj=64, g_base, g_clone=256;
 static uint64_t root=64, vehicle=512, current=256;
 static uint8_t on=1;
+static uint64_t asset=256+AS_OFF;
+static uint64_t rq(uint64_t a) { assert(a==g_clone+ST_ASSET); return asset; }
 static int fail_read;
 static int rd(uint64_t a, void *b, size_t n) {
     if (fail_read) return -1;
@@ -38,6 +40,7 @@ static int prw(uint64_t a, void *b, size_t n, int w) {
 ''' + function + '''
 int main(void) {
     assert(game_poll_custom() == 1);
+    asset=0; assert(game_poll_custom() == -1); asset=g_clone+AS_OFF;
     on=0; assert(game_poll_custom() == 0);
     on=1; current=768; assert(game_poll_custom() == 0);
     current=g_clone; vehicle=0; assert(game_poll_custom() == 0);
@@ -74,21 +77,119 @@ static int prw(uint64_t a, void *b, size_t n, int write) {
 int main(void) {
     uint8_t original[7] = {0x48, 1, 2, 3, 4, 5, 6};
     memcpy(memory, original, 7);
-    assert(unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(unified_hook_available(0, original, 7, 64, "abcd", 0));
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 1));
     memory[64]=0xab; memory[65]=0xcd;
-    assert(unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(unified_hook_available(0, original, 7, 64, "abcd", 0));
     memory[65]=0xce;
-    assert(!unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 0));
     memory[65]=0xcd;
     memory[0]=0xe9; memory[1]=59; memset(memory+2, 0, 3); memory[5]=memory[6]=0x90;
-    assert(unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(unified_hook_available(0, original, 7, 64, "abcd", 0));
+    assert(unified_hook_available(0, original, 7, 64, "abcd", 1));
+    memory[64]=memory[65]=0;
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 1));
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 0));
+    memory[64]=0xab; memory[65]=0xcd;
     memory[1]=60;
-    assert(!unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 0));
     fail_read=1;
-    assert(!unified_hook_available(0, original, 7, 64, "abcd"));
+    assert(!unified_hook_available(0, original, 7, 64, "abcd", 0));
 }
 ''', encoding='utf-8')
     subprocess.run(['cc', '-Wall', '-Werror', '-fsanitize=address,undefined',
                     str(test), '-o', str(binary)], check=True)
     subprocess.run([binary], check=True)
     print('PASS: original/own hook accepted, foreign hook/cave and unreadable memory rejected')
+
+    def extract(name):
+        start = game.index(name)
+        return game[start:game.index('\n}', start) + 2]
+
+    test.write_text(r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+static uint32_t g_pad_last;
+''' + extract('static int skip_edge(') + '\n' + extract('static int radio_disabled(') + r'''
+static int off(const char *text) {
+    FILE *f = tmpfile();
+    assert(f && fputs(text, f) >= 0);
+    rewind(f);
+    int ok = radio_disabled(f);
+    fclose(f);
+    return ok;
+}
+int main(void) {
+    assert(!off("# Custom radio=0\n"));
+    assert(off("Gyro aim=1\r\nCustom radio=0\r\n"));
+    assert(off("  CUSTOM RADIO = 0 # off\n"));
+    assert(!off("Custom radio=0\nCustom radio=1\n"));
+    assert(!off("Custom radio=01\n"));
+    assert(!off("Custom radio=1\n"));
+    assert(!skip_edge(0x0200));
+    assert(skip_edge(0x2200));
+    assert(!skip_edge(0x2200));
+    assert(!skip_edge(0));
+    assert(!skip_edge(0x200c));
+    assert(!skip_edge(0));
+    assert(!skip_edge(0x2600));
+    assert(!skip_edge(0x2200));
+    assert(!skip_edge(0x0202));
+    assert(skip_edge(0x2202));
+}
+''', encoding='utf-8')
+    subprocess.run(['cc', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                    str(test), '-o', str(binary)], check=True)
+    subprocess.run([binary], check=True)
+    print('PASS: VI-Patch settings, single skip, held button, throttle, ViceTuner and LPZ combinations')
+
+    # Run the actual startup control flow with simulated process and wheel readiness.
+    radio = (root / 'src/player/radio.c').read_text(encoding='utf-8')
+    start = radio.index('    // Wait for GTA VI before starting the service.')
+    startup = radio[start:radio.index('    g_sock = socket(', start)]
+    test.write_text(r'''
+#include <assert.h>
+#include <string.h>
+#include <sys/socket.h>
+#define WAVE_UNIFIED
+#define wave_log(...) ((void)0)
+#define L(...) ((void)0)
+#define notify(...) ((void)0)
+#define game_dump_stations() ((void)0)
+#define game_coexist_info() 0
+#define game_cleanup_caves() ((void)0)
+#define wave_shutdown() ((void)0)
+#define vr_stop_service() (++stopped)
+#define vr_inject_service(log) (++services)
+#define game_install_caves() (++installs, 0)
+#define game_init(log) (probes++ < delay ? -1 : process)
+#define game_add_custom() (attempts++ < wheel_delay ? -1 : wheel)
+#define usleep(n) (time_us += (n))
+static int g_ctl=-1, g_game_ok;
+static int stopped, services, probes, delay, process, attempts, wheel_delay, wheel, installs;
+static long long time_us;
+static int launch(void) {
+    stopped=services=probes=attempts=installs=g_game_ok=0;
+    time_us=0;
+''' + startup + r'''
+    return 0;
+}
+int main(void) {
+    assert(!launch() && probes==1 && services==1 && attempts==1 && installs==1 && g_game_ok && !time_us);
+    delay=2; wheel_delay=3;
+    assert(!launch() && probes==3 && services==1 && attempts==4 && time_us==16000000);
+    delay=0; wheel_delay=30;
+    assert(launch()==1 && attempts==30 && stopped==1 && !installs && time_us==58000000);
+    wheel_delay=0; wheel=-2;
+    assert(launch()==1 && attempts==1 && stopped==1 && !installs);
+    for (process=-4; process<=-2; ++process)
+        assert(launch()==1 && !services && !attempts && !installs);
+}
+''', encoding='utf-8')
+    subprocess.run(['cc', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                    str(test), '-o', str(binary)], check=True)
+    subprocess.run([binary], check=True, timeout=5)
+    print('PASS: already running game, delayed startup, radio timeout and conflicts (mocked PS5)')

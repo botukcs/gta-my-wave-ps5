@@ -38,9 +38,9 @@ int vr_service_alive(int wait_ms) {
     struct sockaddr_in to;
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
-    to.sin_port = htons(9110);
+    to.sin_port = htons(9130);
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    struct vr_hdr p = {{'V', 'R', 'A', 'D'}, 4, 0, 0, 0};
+    struct vr_hdr p = {{'M', 'W', '0', '1'}, 4, 0, 0, 0};
     int ok = 0;
     for (int t = 0; t < wait_ms / 100 && !ok; t++) {
         sendto(s, &p, sizeof p, 0, (struct sockaddr *)&to, sizeof to);
@@ -67,15 +67,15 @@ static int to_loader(const uint8_t *b, size_t n) {
     return off == n ? 0 : -1;
 }
 
-static void quit_old_service(void) {
+void vr_stop_service(void) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return;
     struct sockaddr_in to;
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
-    to.sin_port = htons(9110);
+    to.sin_port = htons(9130);
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    struct vr_hdr q = {{'V', 'R', 'A', 'D'}, 9, 0, 0, 1};
+    struct vr_hdr q = {{'M', 'W', '0', '1'}, 9, 0, 0, 1};
     sendto(s, &q, sizeof q, 0, (struct sockaddr *)&to, sizeof to);
     close(s);
 }
@@ -103,7 +103,7 @@ int vr_inject_service(void (*log)(const char *)) {
 #endif
     if (vr_service_alive(300)) {
         if (log) log("old speaker service found, sending QUIT");
-        quit_old_service();
+        vr_stop_service();
         usleep(2000000);
 #ifndef WAVE_UNIFIED
         kill_old_svc(log);
@@ -126,18 +126,16 @@ int vr_inject_service(void (*log)(const char *)) {
             continue;
         }
         if (log) log("service ELF sent to loader");
-        for (int i = 0; i < 30; i++) {
+        for (int i = 0; i < 60; i++) {
             if (vr_service_alive(200)) {
                 if (log) log("speaker service started");
                 return 2;
             }
         }
-        if (attempt == 0) {
-            if (log) log("service sent but no PONG, retrying...");
-            quit_old_service();
-            usleep(1000000);
-        }
+        // A slow first copy may still be starting. Never dispatch a second copy.
+        if (log) log("speaker service timeout");
+        vr_stop_service();
+        break;
     }
-    if (log) log("service sent but no PONG after retries");
     return -1;
 }

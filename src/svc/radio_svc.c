@@ -1,9 +1,9 @@
 // GTA6-FM speaker service — injected into SceShellUI (which has the audio-out budget payloads lack).
 //
-//   player  -> 127.0.0.1:9110  "VRAD" packets (below)
-//   service -> 127.0.0.1:9119  log lines (ShellUI can't write files; the player saves them)
+//   player  -> 127.0.0.1:9130  "MW01" packets (below)
+//   service -> 127.0.0.1:9137  log lines (ShellUI can't write files; the player saves them)
 //
-// Packet: "VRAD" + u8 type + u8 flags + u16 reserved + u32 seq + payload
+// Packet: "MW01" + u8 type + u8 flags + u16 reserved + u32 seq + payload
 //   1 BEGIN   open the TV output
 //   2 PCM     payload = int16 stereo interleaved, 48 kHz
 //   3 END     play what is buffered, then close
@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,8 +28,8 @@
 #include "shellui_inject.h"
 #include "shellui_overlay.h"
 
-#define VR_PORT     9110
-#define VR_LOG_PORT 9119
+#define VR_PORT     9130
+#define VR_LOG_PORT 9137
 #define GRAIN       256                    // frames per sceAudioOutOutput (5.3 ms)
 #define RING_FRAMES (48000 * 4)            // 4 s stereo
 
@@ -74,8 +75,10 @@ static int (*usr_get_initial)(int *);
 static int (*usr_init)(const void *);
 
 static int16_t *g_ring;                        // RING_FRAMES * 2 samples
-static volatile uint32_t g_wr, g_rd;           // frame counters (mod RING_FRAMES)
-static volatile int g_playing, g_end, g_paused, g_quit, g_out_errs;
+static uint32_t g_wr, g_rd;           // frame counters (mod RING_FRAMES)
+static atomic_int g_playing, g_end, g_paused, g_quit;
+static int g_out_errs;
+static atomic_uint g_flush_id;
 static volatile uint32_t g_data, g_silence;
 static volatile pid_t g_game_pid;
 
@@ -84,13 +87,40 @@ static pid_t    g_sui_pid;         // SceShellUI PID
 static intptr_t g_sui_ring_addr;   // ring buffer address in ShellUI
 static intptr_t g_sui_overlay_addr;
 static uint32_t g_overlay_hb;      // heartbeat counter for overlay timeout
-static volatile int g_volume = 70;
+static atomic_int g_volume = 70;
 static uint32_t g_born;
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_kmx = PTHREAD_MUTEX_INITIALIZER;  /* serializes kernel_proc_copy* */
 
-static uint32_t ring_count(void) { return (g_wr - g_rd + RING_FRAMES) % RING_FRAMES; }
+static uint32_t queued_locked(void) { return (g_wr + RING_FRAMES - g_rd) % RING_FRAMES; }
+static uint32_t ring_count(void) {
+    pthread_mutex_lock(&g_mx);
+    uint32_t frames = queued_locked();
+    pthread_mutex_unlock(&g_mx);
+    return frames;
+}
+static void ring_flush(void) {
+    pthread_mutex_lock(&g_mx);
+    g_rd = g_wr;
+    atomic_fetch_add(&g_flush_id, 1);
+    pthread_mutex_unlock(&g_mx);
+}
+static uint32_t ring_take(int16_t *out, int vol, unsigned *id) {
+    pthread_mutex_lock(&g_mx);
+    uint32_t have = g_paused ? 0 : queued_locked();
+    *id = atomic_load(&g_flush_id);
+    if (have >= GRAIN) {
+        for (int i = 0; i < GRAIN; i++) {
+            out[2 * i] = (int16_t)(g_ring[2 * g_rd] * vol / 100);
+            out[2 * i + 1] = (int16_t)(g_ring[2 * g_rd + 1] * vol / 100);
+            g_rd = (g_rd + 1) % RING_FRAMES;
+        }
+    }
+    pthread_mutex_unlock(&g_mx);
+    return have;
+}
 static void ring_put(const int16_t *s, int frames) {
+    pthread_mutex_lock(&g_mx);
     for (int i = 0; i < frames; i++) {
         uint32_t next = (g_wr + 1) % RING_FRAMES;
         if (next == g_rd) break;               // full: drop (the player paces itself on PONG)
@@ -98,6 +128,7 @@ static void ring_put(const int16_t *s, int frames) {
         g_ring[2 * g_wr + 1] = s[2 * i + 1];
         g_wr = next;
     }
+    pthread_mutex_unlock(&g_mx);
 }
 static double mono_now(void) {
     struct timespec ts;
@@ -111,23 +142,26 @@ static int sui_write_grain(const int16_t *pcm) {
     uint32_t wr, rd;
     intptr_t base = g_sui_ring_addr;
     pthread_mutex_lock(&g_kmx);
-    kernel_proc_copyout(g_sui_pid, base + 0, &wr, 4);
-    kernel_proc_copyout(g_sui_pid, base + 4, &rd, 4);
+    if (kernel_proc_copyout(g_sui_pid, base, &wr, 4) ||
+        kernel_proc_copyout(g_sui_pid, base + 4, &rd, 4) ||
+        wr >= SUI_RING_SLOTS || rd >= SUI_RING_SLOTS) {
+        pthread_mutex_unlock(&g_kmx);
+        return -2;
+    }
+    // Leave the large queue in the service where a station change can flush it.
+    if ((wr + SUI_RING_SLOTS - rd) % SUI_RING_SLOTS >= 6) {
+        pthread_mutex_unlock(&g_kmx);
+        return -1;
+    }
     uint32_t next = (wr + 1) % SUI_RING_SLOTS;
-    if (next == rd) { pthread_mutex_unlock(&g_kmx); return -1; }
     intptr_t pcm_off = base + 32 + (intptr_t)wr * SUI_RING_SAMPLES * 2;
-    kernel_proc_copyin(g_sui_pid, pcm, pcm_off, SUI_GRAIN * 2 * sizeof(int16_t));
-    kernel_proc_copyin(g_sui_pid, &next, base + 0, 4);
+    int error = kernel_proc_copyin(g_sui_pid, pcm, pcm_off, SUI_GRAIN * 2 * sizeof(int16_t)) ||
+                kernel_proc_copyin(g_sui_pid, &next, base, 4);
     pthread_mutex_unlock(&g_kmx);
-    return 0;
+    return error ? -2 : 0;
 }
 
-static void sui_set_paused(int p) {
-    pthread_mutex_lock(&g_kmx);
-    kernel_proc_copyin(g_sui_pid, &p, g_sui_ring_addr + 16, 4);
-    pthread_mutex_unlock(&g_kmx);
-}
-
+// Pause the producer only. ShellUI drains at most six grains, then sleeps.
 static void *player(void *arg) {
     (void)arg;
     int tv = -1;
@@ -143,14 +177,11 @@ static void *player(void *arg) {
             return NULL;
         }
         if (!g_playing) {
-            if (g_sui_mode) sui_set_paused(1);
-            else if (tv >= 0) { ao_close(tv); tv = -1; L("TV output closed"); }
+            if (tv >= 0) { ao_close(tv); tv = -1; L("TV output closed"); }
             usleep(5000);
             continue;
         }
-        if (g_sui_mode) {
-            sui_set_paused(g_paused ? 1 : 0);
-        } else if (tv < 0) {
+        if (!g_sui_mode && tv < 0) {
             tv = ao_open(0xFF, 0, 0, GRAIN, 48000, 1);
             L("open MAIN uid=0xFF -> %#x", tv);
             if (tv < 0) { L("ao_open failed, trying ShellUI mode"); g_playing = 0; continue; }
@@ -159,9 +190,11 @@ static void *player(void *arg) {
                 ao_set_volume(tv, 3, vols);
             }
         }
-        uint32_t have = ring_count();
+        unsigned id;
+        int vol = g_volume;
+        uint32_t have = ring_take(out, vol, &id);
         if (g_paused || have < GRAIN) {
-            if (!g_paused && g_end) {
+            if (g_end) {
                 pthread_mutex_lock(&g_mx);
                 g_playing = 0;
                 g_end = 0;
@@ -173,19 +206,13 @@ static void *player(void *arg) {
                 memset(out, 0, sizeof out);
                 ao_output(tv, out);
             } else {
-                usleep(1000);
+                usleep(g_paused ? 10000 : 2000);
             }
             g_silence++;
             continue;
         }
-        int vol = g_volume;
-        for (int i = 0; i < GRAIN; i++) {
-            out[2 * i] = (int16_t)(g_ring[2 * g_rd] * vol / 100);
-            out[2 * i + 1] = (int16_t)(g_ring[2 * g_rd + 1] * vol / 100);
-            g_rd = (g_rd + 1) % RING_FRAMES;
-        }
         g_data++;
-        if (g_data <= 3 || (g_data % 1000) == 0) {
+        if (g_data <= 3 || (g_data % 10000) == 0) {
             L("pcm out: grain %u, have %u, peak %d, vol %d, data_total %u, silence %u",
               GRAIN, have, (int)out[0], vol, g_data, g_silence);
             if (g_sui_mode) {
@@ -202,11 +229,13 @@ static void *player(void *arg) {
             }
         }
         if (g_sui_mode) {
-            while (sui_write_grain(out) < 0) {
-                if (g_quit || !g_playing) break;
-                usleep(500);
+            while (!g_quit && g_playing && !g_paused && id == atomic_load(&g_flush_id)) {
+                int status = sui_write_grain(out);
+                if (!status) break;
+                if (status == -2) { L("ShellUI ring unavailable"); g_quit = 1; break; }
+                usleep(2000);
             }
-        } else {
+        } else if (!g_paused && id == atomic_load(&g_flush_id)) {
             int orc = ao_output(tv, out);
             if (g_out_errs < 5 && orc < 0) { L("ao_output ERR %#x", orc); g_out_errs++; }
         }
@@ -233,7 +262,22 @@ int main(void) {
     ao_attach = sprx_sym("libSceAudioOut.sprx", "sceAudioOutAttachToApplicationByPid");
     usr_get_initial = sprx_sym("libSceUserService.sprx", "sceUserServiceGetInitialUser");
     usr_init = sprx_sym("libSceUserService.sprx", "sceUserServiceInitialize");
-    if (!ao_open || !ao_output || !ao_close) { L("audio out symbols missing"); for (;;) sleep(3600); }
+    if (!ao_open || !ao_output || !ao_close) { L("audio out symbols missing"); return 1; }
+
+    // Reserve the port before starting any audio or overlay workers.
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in me = {0};
+    me.sin_family = AF_INET;
+    me.sin_port = htons(VR_PORT);
+    me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (s < 0 || bind(s, (struct sockaddr *)&me, sizeof me)) {
+        L("speaker port unavailable");
+        if (s >= 0) close(s);
+        return 1;
+    }
+    g_born = (uint32_t)(mono_now() * 1000);
+    g_ring = calloc(RING_FRAMES * 2, sizeof(int16_t));
+    if (!g_ring) { L("audio buffer allocation failed"); close(s); return 1; }
 
     // Try ShellUI injection first (audio actually routes to speakers from ShellUI)
     int sir = sui_inject(&g_sui_pid, &g_sui_ring_addr, &g_sui_overlay_addr,
@@ -248,21 +292,8 @@ int main(void) {
         kernel_proc_copyout(g_sui_pid, g_sui_ring_addr + 24, &ok, 4);
         kernel_proc_copyout(g_sui_pid, g_sui_ring_addr + 28, &err, 4);
         L("stub status: handle=%d out_ok=%u out_err=%u", handle, ok, err);
-        if (g_sui_overlay_addr) {
-            int32_t final_stage = 0;
-            for (int i = 0; i < 10; i++) {
-                int32_t stage = 0;
-                kernel_proc_copyout(g_sui_pid, g_sui_overlay_addr +
-                    (intptr_t)__builtin_offsetof(struct overlay_args, stage), &stage, 4);
-                L("overlay stage: %d (probe %d)", stage, i);
-                final_stage = stage;
-                if (stage >= 20 || stage < 0) break;
-                usleep(500000);
-            }
-            FILE *sf = fopen("/data/gta6-fm/ov_stage.txt", "w");
-            if (sf) { fprintf(sf, "stage=%d ov_addr=%lx sui=%d\n",
-                final_stage, (unsigned long)g_sui_overlay_addr, (int)g_sui_pid); fclose(sf); }
-        }
+        // The overlay waits for the game scene independently of audio startup.
+        L("overlay present=%d", g_sui_overlay_addr != 0);
     } else {
         L("ShellUI injection failed (%d), falling back to local audio", sir);
         if (usr_init) { int r = usr_init(NULL); L("sceUserServiceInitialize -> %d", r); }
@@ -270,41 +301,16 @@ int main(void) {
     }
     L("mode: %s", g_sui_mode ? "ShellUI" : "local (audio may not route)");
 
-    g_ring = calloc(RING_FRAMES * 2, sizeof(int16_t));
-
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    { int one = 1;
-      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-      setsockopt(s, SOL_SOCKET, 0x0200/*SO_REUSEPORT*/, &one, sizeof one); }
     int big = 4 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
-    struct sockaddr_in me;
-    memset(&me, 0, sizeof me);
-    me.sin_family = AF_INET;
-    me.sin_port = htons(VR_PORT);
-    me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    // handover: ask an older copy to quit, then take the port; a QUIT carrying our own
-    // birth time can arrive late over loopback and is ignored.
-    g_born = (uint32_t)(mono_now() * 1000);
-    {
-        struct vr_hdr q = {{'V', 'R', 'A', 'D'}, 9, 0, 0, g_born};
-        int t = socket(AF_INET, SOCK_DGRAM, 0);
-        sendto(t, &q, sizeof q, 0, (struct sockaddr *)&me, sizeof me);
-        close(t);
-    }
-    int b = -1;
-    for (int tries = 0; tries < 20 && b != 0; tries++) {
-        b = bind(s, (struct sockaddr *)&me, sizeof me);
-        if (b != 0) usleep(250000);
-    }
-    L("bind %d -> %d", VR_PORT, b);
     struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 
     pthread_t th;
-    pthread_create(&th, NULL, player, NULL);
+    int started = !pthread_create(&th, NULL, player, NULL);
+    if (!started) { L("audio thread unavailable"); g_quit = 1; }
 
-    static uint8_t buf[65536];
+    _Alignas(4) static uint8_t buf[65536];
     uint32_t rx_total = 0, rx_pcm = 0, rx_ping = 0, hb_tick = 0;
     for (;;) {
         if (g_quit) {
@@ -318,9 +324,15 @@ int main(void) {
                 pthread_mutex_unlock(&g_kmx);
                 L("signaled overlay quit");
             }
-            pthread_join(th, NULL);
-            L("handed over to a newer copy - idle");
-            for (;;) sleep(3600);
+            if (started) pthread_join(th, NULL);
+            else if (g_sui_mode) {
+                int one = 1;
+                kernel_proc_copyin(g_sui_pid, &one, g_sui_ring_addr + 8, 4);
+            }
+            free(g_ring);
+            L("service stopped");
+            close(g_log_sock);
+            return started ? 0 : 1;
         }
         struct sockaddr_in from;
         socklen_t fl = sizeof from;
@@ -332,7 +344,7 @@ int main(void) {
         if (n < (ssize_t)sizeof(struct vr_hdr)) continue;
         rx_total++;
         struct vr_hdr *h = (struct vr_hdr *)buf;
-        if (memcmp(h->magic, "VRAD", 4)) continue;
+        if (memcmp(h->magic, "MW01", 4)) continue;
         switch (h->type) {
         case 1:  // BEGIN (seq = game pid if nonzero)
             if (h->seq) g_game_pid = (pid_t)h->seq;
@@ -367,16 +379,13 @@ int main(void) {
                 L("volume %d", g_volume);
             }
             break;
-        case 6: g_paused = 1; L("PAUSE"); break;
+        case 6: g_paused = 1; ring_flush(); L("PAUSE"); break;
         case 7: g_paused = 0; L("RESUME"); break;
         case 8:  // FLUSH
-            pthread_mutex_lock(&g_mx);
-            g_rd = g_wr;
-            pthread_mutex_unlock(&g_mx);
+            ring_flush();
             L("FLUSH");
             break;
         case 9:  // QUIT
-            if (h->seq == g_born) break;       // our own start-up QUIT, arrived late
             L("QUIT received");
             g_quit = 1;
             break;

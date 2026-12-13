@@ -108,8 +108,7 @@ static void native_cleanup(void);
 // Coexistence: detected state of other payloads
 static int g_vipatch_detected;    // 1 = VI-Patch is running
 static int g_mvfg_detected;       // 1 = MVFG is running (owns BSS 0xE7C6000+ and caves)
-static int g_ext_custom;          // 1 = Custom station was added by another payload
-static int g_ext_caves;           // 1 = caves already installed by another payload
+static int own_station;
 
 // MVFG pad masking: write menu_open to MVFG's mh_state so it zeros game input
 #define MH_STATE_ADDR 0xEBC7000ULL
@@ -267,11 +266,39 @@ int game_alive(void) {
 }
 
 static int port_busy(int port) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
+    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 1;
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int busy = bind(s, (struct sockaddr *)&a, sizeof a) != 0;
     close(s); return busy;
+}
+
+// Only share VI-Patch sessions with its own Custom radio explicitly disabled.
+static int radio_disabled(FILE *config) {
+    char line[512];
+    int disabled = 0;
+    while (fgets(line, sizeof line, config)) {
+        char *key = line + strspn(line, " \t");
+        if (strncasecmp(key, "Custom radio", 12)) continue;
+        char *v = key + 12;
+        v += strspn(v, " \t");
+        if (*v++ != '=') return 0;
+        v += strspn(v, " \t");
+        if (*v++ != '0') return 0;
+        v += strspn(v, " \t\r\n");
+        if (*v && *v != '#') return 0;
+        disabled = 1;
+    }
+    return disabled && !ferror(config);
+}
+static int radio_compatible(void) {
+    if (port_busy(9118)) return 0;
+    if (!port_busy(47991)) return 1;
+    FILE *f = fopen("/data/vi-patch/vipatch.txt", "r");
+    if (!f) return 0;
+    int ok = radio_disabled(f);
+    fclose(f);
+    return ok;
 }
 
 int game_init(game_log_fn log) {
@@ -281,8 +308,8 @@ int game_init(game_log_fn log) {
     g_base = 0x400000;
 #ifdef WAVE_UNIFIED
     if (rq(g_base + PAGE_RVA) == MVFG_MAGIC ||
-        rq(g_base + FM_BRIDGE_OFF) == FM_BRIDGE_MAGIC || port_busy(47991)) {
-        L("unified: another game payload is active; restart game for an isolated session");
+        rq(g_base + FM_BRIDGE_OFF) == FM_BRIDGE_MAGIC) {
+        L("unified: MVFG radio region occupied");
         return -2;
     }
 #endif
@@ -291,6 +318,9 @@ int game_init(game_log_fn log) {
     if (!g_cr3 || !g_dmap) { L("native: process memory access not ready"); return -1; }
     L("native: process memory access initialized");
 #endif
+    if (!radio_compatible()) return -3;
+    if (port_busy(9112)) return -4;
+    L("coexistence: ViceTuner lock=%d", port_busy(47961));
     // Coexistence: detect VI-Patch by its lock port (47991)
     g_vipatch_detected = port_busy(47991);
     if (g_vipatch_detected) L("game: VI-Patch detected (port 47991 busy)");
@@ -317,7 +347,6 @@ int game_init(game_log_fn log) {
 
     L("game: GTA VI pid %d, eboot base 0x%llx, clone at 0x%llx",
       (int)g_pid, (unsigned long long)g_base, (unsigned long long)g_clone);
-    mh_probe();
     return 0;
 }
 
@@ -342,6 +371,7 @@ int game_in_vehicle(void) {
 
 // ---- radio wheel injection ----
 
+static int radio_regions_available(void);
 int game_add_custom(void) {
 #ifdef WAVE_NATIVE
     return native_add();
@@ -364,18 +394,28 @@ int game_add_custom(void) {
     int in_list = -1;
     for (uint32_t i = 0; i < count; i++) if (list[i] == g_clone) in_list = (int)i;
 
-    if (in_list < 0 && g_vipatch_detected) {
-        for (uint32_t i = 0; i < wheel; i++) {
-            if (!list[i]) continue;
-            uint64_t as = 0; uint32_t h = 0;
-            if (!rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == RC_HASH) {
-                g_clone = list[i];
-                g_ext_custom = 1;
-                L("game_add: VI-Patch Custom station found at index %u (%llx), attaching", i, (unsigned long long)g_clone);
-                game_ui_entry();
-                return 0;
-            }
-        }
+    if (!radio_compatible() || !radio_regions_available()) {
+        L("Custom radio conflict before station setup");
+        return -2;
+    }
+    for (uint32_t i = 0; i < wheel; i++) {
+        uint64_t asset = 0;
+        uint32_t hash = 0;
+        if (list[i] && list[i] != g_clone && !rd(list[i] + ST_ASSET, &asset, 8) &&
+            asset && !rd(asset + 8, &hash, 4) && hash == RC_HASH) return -2;
+    }
+    if (in_list < 0 && wheel != 22) return -2;
+    if (own_station && rq(g_clone + ST_ASSET) != g_clone + AS_OFF) return -2;
+    if (!own_station) {
+        if (in_list >= 0) return -2;
+        uint8_t control[0x28];
+        if (rd(g_base + REQP, control, sizeof control)) return -1;
+        for (size_t i = 0; i < sizeof control; i++)
+            if (control[i]) { L("Custom control area occupied"); return -2; }
+        uint8_t space[AS_OFF + AS_MAX];
+        if (rd(g_clone, space, sizeof space)) return -1;
+        for (size_t i = 0; i < sizeof space; i++)
+            if (space[i]) { L("Custom station space occupied"); return -2; }
     }
 
     if (in_list >= 0)
@@ -432,18 +472,22 @@ int game_add_custom(void) {
     if (alen > 0x48) { uint32_t z = 0; memcpy(as + 0x3c, &z, 4); memset(as + 0x40, 0, alen - 0x40); }
     { uint32_t z = 0; memcpy(as + 0x38, &z, 4); }
 
-    static uint8_t zero[0x1000 - AS_OFF];
-    if (wr(g_clone + AS_OFF, zero, sizeof zero) || wr(g_clone + AS_OFF, as, alen) || wr(g_clone, st, ST_SIZE)) {
+    // Set the silent slot in the template before publishing the station.
+    memset(st + 0x624, 0xff, 4);
+    // VI-Patch Gyro Aim starts immediately after the station asset.
+    _Static_assert(AS_OFF + AS_MAX == 0xB00, "Custom allocation exceeds caves.map");
+    if (alen > AS_MAX) return -2;
+    memset(as + alen, 0, AS_MAX - alen);
+    if (wr(g_clone + AS_OFF, as, sizeof as) || wr(g_clone, st, ST_SIZE)) {
         L("game_add: clone write failed"); return -1;
     }
 
-    // D1: no physical slot for clone
-    { uint32_t m1 = 0xFFFFFFFFu; wr(g_clone + 0x624, &m1, 4); }
 
+    own_station = 1;
     L("game_add: clone at %llx, name hash %08x", (unsigned long long)g_clone, h);
 
     if (in_list >= 0) {
-        uint32_t one = 1; wr(g_obj + O_CHANGE, &one, 4);
+        uint32_t one = 1; if (wr(g_obj + O_CHANGE, &one, 4)) return -2;
         L("game_add: Custom refreshed in place");
         game_ui_entry();
         return 0;
@@ -455,7 +499,7 @@ int game_add_custom(void) {
     if (!r) r = wr(g_obj + O_LIST + 8ull * wheel, &g_clone, 8);
     if (!r) r = wr(g_obj + O_WHEEL, &w1, 4);
     if (!r) r = wr(g_obj + O_CHANGE, &one, 4);
-    if (r) { L("game_add: list write failed"); return -1; }
+    if (r) { L("game_add: list write failed, cancelling retries"); return -2; }
     L("game_add: Custom station added to wheel (slot %u)", wheel);
 
     game_ui_entry();
@@ -700,7 +744,7 @@ void game_update_name(const char *title) {
 
 static uint64_t scan_emitters(uint64_t want) {
     if (!g_obj) return 0;
-    uint32_t n = rdw(g_obj + O_MAPN); uint64_t tb = rq(g_obj + O_MAPB), hit = 0, any = 0;
+    uint32_t n = rdw(g_obj + O_MAPN); uint64_t tb = rq(g_obj + O_MAPB);
     if (!n || !tb || n > 4096) return 0;
     static uint8_t bk[0x110];
     for (uint32_t b = 0; b < n; b++) {
@@ -709,40 +753,50 @@ static uint64_t scan_emitters(uint64_t want) {
             if (bk[s] & 0x80) continue;
             uint64_t k, e; memcpy(&k, bk + 0x10 + s * 16, 8); memcpy(&e, bk + 0x18 + s * 16, 8);
             if (!e) continue;
-            uint64_t st = rq(e + E_ST); uint8_t on = 0; rd(e + E_ON, &on, 1);
-            if (st == want && want) { if (on) hit = e; else if (!any) any = e; }
+            if (rq(e + E_ST) != want) continue;
+            uint8_t on = 0;
+            if (!rd(e + E_ON, &on, 1) && on) return e;
         }
     }
-    return hit ? hit : any;
+    return 0;
 }
 
 // ---- cave installation ----
 
 #ifdef WAVE_UNIFIED
 static int unified_hook_available(uint32_t site, const uint8_t *original, size_t site_size,
-                                  uint32_t cave, const char *hex) {
+                                  uint32_t cave, const char *hex, int installed) {
     uint8_t current_site[8], expected_site[8], expected_cave[256], current_cave[256];
     int bytes = hexb(hex, expected_cave, sizeof expected_cave);
-    if (bytes <= 0 || site_size > sizeof current_site ||
+    if (bytes <= 0 || site_size < 5 || site_size > sizeof current_site ||
         prw(g_base + site, current_site, site_size, 0) ||
         prw(g_base + cave, current_cave, (size_t)bytes, 0)) return 0;
     memset(expected_site, 0x90, site_size);
     expected_site[0] = 0xe9;
     int32_t offset = (int32_t)(cave - (site + 5));
     memcpy(expected_site + 1, &offset, sizeof offset);
-    if (memcmp(current_site, original, site_size) &&
-        memcmp(current_site, expected_site, site_size)) return 0;
+    int own_site = !memcmp(current_site, expected_site, site_size);
+    int own_body = !memcmp(current_cave, expected_cave, (size_t)bytes);
+    if (installed || own_site) return own_site && own_body;
+    if (memcmp(current_site, original, site_size)) return 0;
     int empty = 1;
     for (int i = 0; i < bytes; ++i) empty &= current_cave[i] == 0;
-    return empty || !memcmp(current_cave, expected_cave, (size_t)bytes);
+    return empty || own_body;
 }
 #endif
+
+static int radio_regions_available(void) {
+    g_cr3 = proc_cr3(g_pid);
+    return g_cr3 && unified_hook_available(S_SITE, S_ORIG, sizeof S_ORIG, S_CAVE, SKIP_CAVE, g_caves_installed)
+        && unified_hook_available(SITE, SITE_ORIG, sizeof SITE_ORIG, CAVE_OFF, OFF_CAVE, g_offcave_installed);
+}
 
 int game_install_caves(void) {
 #ifdef WAVE_NATIVE
     return native_install();
 #endif
     if (g_pid < 0 || !g_obj) { L("game_caves: no game/obj"); return -1; }
+    if (!radio_compatible() || !own_station || rq(g_clone + ST_ASSET) != g_clone + AS_OFF) return -1;
     g_cr3 = proc_cr3(g_pid);
     if (!g_cr3) { L("game_caves: no page table"); return -1; }
 
@@ -762,8 +816,8 @@ int game_install_caves(void) {
     }
 
 #ifdef WAVE_UNIFIED
-    if (!unified_hook_available(S_SITE, S_ORIG, sizeof S_ORIG, S_CAVE, SKIP_CAVE) ||
-        !unified_hook_available(SITE, SITE_ORIG, sizeof SITE_ORIG, CAVE_OFF, OFF_CAVE)) {
+    if (!unified_hook_available(S_SITE, S_ORIG, sizeof S_ORIG, S_CAVE, SKIP_CAVE, g_caves_installed) ||
+        !unified_hook_available(SITE, SITE_ORIG, sizeof SITE_ORIG, CAVE_OFF, OFF_CAVE, g_offcave_installed)) {
         L("unified: Custom hooks unavailable; playback disabled");
         return -1;
     }
@@ -779,11 +833,8 @@ int game_install_caves(void) {
     int skip_occupied = 0;
     for (int i = 0; i < cn; i++) if (cur[i] && cur[i] != cave[i]) { skip_occupied = 1; break; }
 
-    if (skip_occupied && g_vipatch_detected) {
-        L("game_caves: skip cave occupied by VI-Patch, reusing");
-        g_caves_installed = 1;
-        g_ext_caves = 1;
-    } else {
+    if (skip_occupied) return -1;
+    {
         uint32_t z[2] = { 0, 0 };
         if (prw(g_base + S_ON, z, 8, 1)) { L("game_caves: bss words not writable"); return -1; }
         if (prw(g_base + S_CAVE, cave, cn, 1)) return -1;
@@ -793,9 +844,9 @@ int game_install_caves(void) {
             memcpy(j + 1, &rel, 4);
             if (prw(g_base + S_SITE, j, 8, 1)) return -1;
         }
+        g_caves_installed = 1;
         uint32_t on = 1;
         if (prw(g_base + S_ON, &on, 4, 1)) return -1;
-        g_caves_installed = 1;
         L("game_caves: skip cave installed");
     }
 
@@ -805,19 +856,15 @@ int game_install_caves(void) {
     if (prw(g_base + SITE, osite, 7, 0)) { L("game_caves: off site read failed"); return -1; }
     int off_site_ours = osite[0] == 0xe9;
     if (!off_site_ours && memcmp(osite, SITE_ORIG, 7)) {
-        L("game_caves: off site already hooked by another payload, reusing");
-        g_offcave_installed = 1;
-        goto cap;
+        return -1;
     }
     if (prw(g_base + CAVE_OFF, ocur, ocn, 0)) { L("game_caves: off cave read failed"); return -1; }
 
     int off_occupied = 0;
     for (int i = 0; i < ocn; i++) if (ocur[i] && ocur[i] != ocave[i]) { off_occupied = 1; break; }
 
-    if (off_occupied && g_vipatch_detected) {
-        L("game_caves: off cave occupied by VI-Patch, reusing");
-        g_offcave_installed = 1;
-    } else {
+    if (off_occupied) return -1;
+    {
         uint8_t words[0x14]; memset(words, 0, sizeof words);
         if (prw(g_base + REQP, words, sizeof words, 1) ||
             prw(g_base + CAVE_OFF, ocave, ocn, 1)) return -1;
@@ -830,7 +877,6 @@ int game_install_caves(void) {
         g_offcave_installed = 1;
         L("game_caves: off cave installed");
     }
-cap:
 
 #ifndef WAVE_UNIFIED
     game_cap_install();
@@ -911,16 +957,19 @@ void game_cleanup_caves(void) {
     native_cleanup();
 #endif
     if (g_pid < 0 || !g_cr3) return;
-    if (g_ext_caves) { L("game_caves: external caves, skipping cleanup"); return; }
+    if (!radio_compatible() || !radio_regions_available() || rq(g_clone + ST_ASSET) != g_clone + AS_OFF) { L("radio regions changed, skipping cleanup"); return; }
     if (g_caves_installed) {
         uint32_t off = 0;
-        prw(g_base + S_ON, &off, 4, 1);
+        if (prw(g_base + S_ON, &off, 4, 1)) { L("game_caves: disable failed"); return; }
         usleep(200000);
-        prw(g_base + S_SITE, (void *)S_ORIG, 8, 1);
+        if (!radio_regions_available() || prw(g_base + S_SITE, (void *)S_ORIG, 8, 1)) {
+            L("game_caves: skip cleanup cancelled"); return;
+        }
         L("game_caves: skip cave removed");
     }
     if (g_offcave_installed) {
-        prw(g_base + SITE, (void *)SITE_ORIG, 7, 1);
+        if (!unified_hook_available(SITE, SITE_ORIG, sizeof SITE_ORIG, CAVE_OFF, OFF_CAVE, 1) ||
+            prw(g_base + SITE, (void *)SITE_ORIG, 7, 1)) { L("game_caves: off cleanup cancelled"); return; }
         L("game_caves: off cave removed");
     }
     if (g_cap_installed == 1) {
@@ -952,6 +1001,8 @@ int game_poll_custom(void) {
     if (!f68) return -1;
 
     int is_custom = (f68 == g_clone && veh && on == 1);
+
+    if (is_custom && rq(g_clone + ST_ASSET) != g_clone + AS_OFF) return -1;
 
     if (is_custom && g_offcave_installed) {
         /* Bound the full table walk to once a second while Custom stays active. */
@@ -1039,21 +1090,18 @@ void game_set_button(const char *action, const char *combo) {
 
 static uint32_t bridge_pad_read(void);
 static uint64_t pad_ms(void);
-// ---- configurable next/prev combo (PAD0_HELD) ----
-
-int game_poll_pad(void) {
-    if (g_pid < 0) return 0;
-    uint32_t h = 0;
-    if (rd(g_base + PAD0_HELD, &h, 4)) return 0;
-    int nx = (h & 0x2008) == 0x2008;   /* R1(0x8) + Right(0x2000) */
-    int pv = (h & 0x8008) == 0x8008;   /* R1(0x8) + Left(0x8000) */
-    int was_nx = (g_pad_last & 0x2008) == 0x2008;
-    int was_pv = (g_pad_last & 0x8008) == 0x8008;
-    g_pad_last = h;
-    if (nx && !was_nx) return 1;
-    if (pv && !was_pv) return -1;
-    return 0;
+// VI-Patch rc_pad: L3 + D-pad Right. Read only, never mask game input.
+static int skip_edge(uint32_t held) {
+    uint32_t before = g_pad_last;
+    g_pad_last = held;
+    return !(before & 0x2000u) && (held & 0xFFFCu) == 0x2200u;
 }
+int game_poll_pad(void) {
+    uint32_t held;
+    if (g_pid < 0 || rd(g_base + PAD0_HELD, &held, sizeof held)) return 0;
+    return skip_edge(held);
+}
+void game_reset_pad(void) { g_pad_last = 0x2000u; }
 
 // ---- Menu pad polling ----
 // Game internal pad bits (PPSA38500):
@@ -1366,7 +1414,7 @@ int game_menu_poll(int menu_open) {
         }
 
         /* menu toggle — configurable combo, edge or held >250ms */
-        int mt_all = g_btn_menu_mod | g_btn_menu_trig;
+        uint32_t mt_all = g_btn_menu_mod | g_btn_menu_trig;
         int combo_held = (btn & mt_all) == mt_all;
         /* L1 guard: if the combo doesn't use L1, reject when L1 is also held */
         int l1_block = !(g_btn_menu_mod & MB_L1) && (btn & MB_L1);
@@ -1507,6 +1555,7 @@ int game_menu_poll(int menu_open) {
 
 int game_check_readd(void) {
     if (g_pid < 0 || !g_obj) return 0;
+    if (!radio_compatible() || !radio_regions_available() || rq(g_clone + ST_ASSET) != g_clone + AS_OFF) return -1;
     uint64_t obj = rq(g_base + OBJ_RVA);
     if (!obj) return 0;
     g_obj = obj;

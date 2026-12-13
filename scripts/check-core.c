@@ -1,6 +1,11 @@
 /* Regression checks for account changes while a refresh request is in flight. */
 #include "../src/player/wave.c"
 #include <assert.h>
+static void *fake_prefetch(void *unused) {
+    (void)unused;
+    ahead.ready = 1;
+    return NULL;
+}
 int main(void) {
     int control = wave_open_control();
     assert(control >= 0);
@@ -64,8 +69,50 @@ int main(void) {
     session_generation = generation;
     wave_started();
     assert(!strcmp(current_title, "First track"));
+    wave_set_volume(74);
+    wave_set_output(1);
+    result = web_api("/api/status", NULL);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(result, "volume")) == 74);
+    assert(!strcmp(str(result, "title"), "First track") && !strcmp(str(result, "message"), playing_message));
+    cJSON_Delete(result);
+    wave_set_output(0);
+    result = web_api("/api/status", NULL);
+    assert(!*str(result, "title") && strcmp(str(result, "message"), playing_message));
+    cJSON_Delete(result);
     wave_finished(1);
     assert(!*current_title && !*prepared_title);
+    char id[80];
+    cJSON *song = cJSON_Parse("{\"id\":123456}");
+    assert(get_track_id(song, id, sizeof id) && !strcmp(id, "123456"));
+    cJSON_Delete(song);
+    assert(!get_track_id(NULL, id, sizeof id));
+    copy(ahead.id, sizeof ahead.id, "123456");
+    ahead.generation = generation;
+    for (int i = 0; i < 4; i++) {
+        FILE *next = fopen(NEXT_FILE, "wb");
+        assert(next && fputs("fixture", next) >= 0 && !fclose(next));
+        ahead.ready = 1;
+        atomic_store(&fetch_cancel, i == 2);
+        int hit = take_prepared(i == 0 ? "7" : "123456", i == 1 ? in_flight : generation);
+        assert(hit == (i == 3) && access(NEXT_FILE, F_OK) != 0 && !ahead.ready);
+        assert((access(AUDIO_FILE, F_OK) == 0) == hit);
+        unlink(AUDIO_FILE);
+    }
+    sequence = cJSON_Parse("[{},{}]");
+    position = 0;
+    atomic_store(&fetch_cancel, 1);
+    ahead.started = 1;
+    assert(!pthread_create(&ahead.thread, NULL, fake_prefetch, NULL));
+    char title[80];
+    assert(!fetch_next(title, sizeof title));
+    assert(position == 1 && !ahead.ready && !ahead.started);
+    ahead.generation = in_flight;
+    ahead.started = 1;
+    assert(!pthread_create(&ahead.thread, NULL, fake_prefetch, NULL));
+    assert(!fetch_next(title, sizeof title));
+    assert(position == 1 && !ahead.ready && !ahead.started);
+    atomic_store(&fetch_cancel, 0);
+    puts("PASS: prefetch ID, stale account, cancellation, repeated skip and handoff");
     unsigned long before = atomic_load(&requests);
     result = request(API "/rotor/session/new", "{}", 1, 0, in_flight);
     assert(!result && atomic_load(&requests) == before); /* stale account never reaches network */

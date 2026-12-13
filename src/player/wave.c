@@ -32,6 +32,7 @@ static char device_code[512];
 static time_t device_deadline, poll_after;
 static int poll_interval = 5;
 static char message[160] = "Войдите в Яндекс Музыку", current_title[256];
+static int output_on, output_volume = 35;
 static char prepared_title[256]; /* Worker hands this to the player through pthread_join. */
 #ifdef WAVE_STREAM_SOURCE
 static const char playing_message[] = "Передача трека радиопроигрывателю";
@@ -41,6 +42,8 @@ static const char playing_message[] = "Воспроизведение «Моей
 static char session[256], batch[256], track_id[80];
 static cJSON *sequence, *history;
 static int position, active, server_fd = -1;
+static unsigned duration_ms;
+unsigned wave_duration_ms(void) { return duration_ms; }
 static atomic_int running;
 static unsigned generation, session_generation;
 static int refresh_needed, auth_invalid;
@@ -48,6 +51,17 @@ static pthread_t web_thread;
 static double played;
 static int progress_step;
 static atomic_int fetch_cancel;
+int wave_cancelled(void) { return atomic_load(&fetch_cancel); }
+void wave_set_volume(int volume) {
+    pthread_mutex_lock(&mx);
+    output_volume = volume;
+    pthread_mutex_unlock(&mx);
+}
+void wave_set_output(int on) {
+    pthread_mutex_lock(&mx);
+    output_on = on;
+    pthread_mutex_unlock(&mx);
+}
 static atomic_ulong requests, request_errors, audio_errors;
 static int curl_initialized;
 static unsigned web_port;
@@ -89,7 +103,11 @@ static const char *str(cJSON *o, const char *k) {
     return cJSON_IsString(v) ? v->valuestring : "";
 }
 static void copy(char *out, size_t n, const char *s) { snprintf(out, n, "%s", s); }
-static void note(const char *s) { pthread_mutex_lock(&mx); copy(message, sizeof message, s); pthread_mutex_unlock(&mx); }
+static void note(const char *s) {
+    pthread_mutex_lock(&mx);
+    if (strcmp(message, playing_message)) copy(message, sizeof message, s);
+    pthread_mutex_unlock(&mx);
+}
 struct memory { char *p; size_t n, limit, capacity; };
 static size_t receive(void *p, size_t s, size_t n, void *u) {
     struct memory *m = u;
@@ -134,8 +152,8 @@ static cJSON *request(const char *url, const char *body, int auth, int form, uns
     }
     struct memory m = {NULL, 0, 2 * 1024 * 1024, 0};
     struct curl_slist *headers = NULL;
+    if ((auth && strcmp(operation(url), "feedback")) || !strcmp(operation(url), "audio-link")) cancellable(c);
     if (auth) {
-        if (strcmp(operation(url), "feedback")) cancellable(c);
         char h[4200];
         pthread_mutex_lock(&mx);
         if (generation != expected || !*token) { pthread_mutex_unlock(&mx); curl_easy_cleanup(c); wave_log(WL_DEBUG, "request discarded: account changed"); return NULL; }
@@ -302,7 +320,9 @@ static size_t receive_audio(char *data, size_t size, size_t count, void *user) {
     sink->bytes += bytes;
     return bytes;
 }
-static int download_track(const char *id) {
+#define NEXT_FILE WAVE_DIR "/wave-next.mp3"
+/* Exactly one audio writer. The next foreground fetch joins it before using the temp file. */
+static int download_track(const char *id, const char *target) {
     char path[256]; snprintf(path, sizeof path, "/tracks/%s/download-info", id);
     cJSON *r = api(path, NULL), *item, *best = NULL;
     if (!r) return 0;
@@ -337,15 +357,16 @@ static int download_track(const char *id) {
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); curl_easy_setopt(c, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive_audio); curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
-    CURLcode rc = curl_easy_perform(c); long status = 0; curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status); curl_easy_cleanup(c);
+    CURLcode rc = curl_easy_perform(c); long status = 0; curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    double elapsed = 0; curl_easy_getinfo(c, CURLINFO_TOTAL_TIME, &elapsed); curl_easy_cleanup(c);
     if (close(sink.fd) < 0) sink.error = errno;
     int cancelled = atomic_load(&fetch_cancel);
     int ok = !cancelled && !sink.error && rc == CURLE_OK && status == 200 && sink.bytes > 1024;
-    if (ok && rename(AUDIO_FILE ".tmp", AUDIO_FILE) < 0) {
+    if (ok && rename(AUDIO_FILE ".tmp", target) < 0) {
         sink.error = errno;
         ok = 0;
     }
-    wave_log(ok || cancelled ? WL_INFO : WL_WARN, "audio download track=%s http=%ld curl=%d bytes=%zu saved=%d cancelled=%d file_errno=%d", id, status, (int)rc, sink.bytes, ok, cancelled, sink.error);
+    wave_log(ok || cancelled ? WL_INFO : WL_WARN, "audio download track=%s http=%ld curl=%d bytes=%zu saved=%d cancelled=%d file_errno=%d elapsed_ms=%.0f", id, status, (int)rc, sink.bytes, ok, cancelled, sink.error, elapsed * 1000);
     if (!ok) {
         unlink(AUDIO_FILE ".tmp");
         if (!cancelled) {
@@ -355,7 +376,64 @@ static int download_track(const char *id) {
     }
     return ok;
 }
+static struct {
+    pthread_t thread;
+    int started, ready;
+    unsigned generation;
+    char id[80];
+} ahead;
+static int get_track_id(cJSON *track, char *out, size_t size) {
+    const char *id = str(track, "id");
+    char numeric[40];
+    if (!*id) {
+        snprintf(numeric, sizeof numeric, "%.0f", cJSON_GetNumberValue(cJSON_GetObjectItem(track, "id")));
+        id = numeric;
+    }
+    if (!*id || strlen(id) >= size || !strcmp(id, "0") || strspn(id, "0123456789:") != strlen(id)) return 0;
+    copy(out, size, id);
+    return 1;
+}
+static void *prepare_audio(void *unused) {
+    (void)unused;
+    ahead.ready = download_track(ahead.id, NEXT_FILE);
+    wave_log(WL_INFO, "prefetch complete track=%s saved=%d", ahead.id, ahead.ready);
+    return NULL;
+}
+static void prefetch(void) {
+    if (ahead.started || atomic_load(&fetch_cancel)) return;
+    cJSON *item = cJSON_GetArrayItem(sequence, position);
+    if (!get_track_id(cJSON_GetObjectItem(item, "track"), ahead.id, sizeof ahead.id)) return;
+    ahead.generation = session_generation;
+    ahead.ready = 0;
+    ahead.started = pthread_create(&ahead.thread, NULL, prepare_audio, NULL) == 0;
+    if (!ahead.started) wave_log(WL_WARN, "prefetch thread unavailable");
+}
+static void join_prepare(void) {
+    if (ahead.started) pthread_join(ahead.thread, NULL);
+    ahead.started = 0;
+}
+static int take_prepared(const char *id, unsigned gen) {
+    int hit = ahead.ready && ahead.generation == gen && !strcmp(id, ahead.id)
+        && !atomic_load(&fetch_cancel) && !rename(NEXT_FILE, AUDIO_FILE);
+    ahead.ready = 0;
+    if (!hit) unlink(NEXT_FILE);
+    return hit;
+}
 static int fetch_next(char *title, unsigned size) {
+    int was_preparing = ahead.started;
+    join_prepare();
+    if (wave_cancelled()) {
+        // A second skip while the first skip waits for prefetch must consume
+        // the pending item, just as cancellation of a foreground download does.
+        pthread_mutex_lock(&mx);
+        if (was_preparing && generation == ahead.generation &&
+            session_generation == generation && position < cJSON_GetArraySize(sequence))
+            ++position;
+        pthread_mutex_unlock(&mx);
+        ahead.ready = 0;
+        unlink(NEXT_FILE);
+        return 0;
+    }
     char refresh_copy[4096];
     pthread_mutex_lock(&mx); int renew = refresh_needed && *refresh; unsigned refresh_generation = generation; copy(refresh_copy, sizeof refresh_copy, refresh); refresh_needed = 0; pthread_mutex_unlock(&mx);
     if (renew) {
@@ -380,27 +458,43 @@ static int fetch_next(char *title, unsigned size) {
         curl_easy_cleanup(encoder);
     }
     pthread_mutex_lock(&mx); int authorized = *token != 0 && !auth_invalid; unsigned gen = generation; pthread_mutex_unlock(&mx);
-    if (!authorized) return 0;
+    if (!authorized) { ahead.ready = 0; unlink(NEXT_FILE); return 0; }
     if (gen != session_generation) {
+        ahead.ready = 0; unlink(NEXT_FILE);
         wave_log(WL_DEBUG, "rotor reset for account generation=%u", gen);
         session[0] = 0; cJSON_Delete(sequence); sequence = NULL; cJSON_Delete(history); history = cJSON_CreateArray(); session_generation = gen;
     }
     if (position >= cJSON_GetArraySize(sequence) && !load_batch()) return 0;
     cJSON *track = cJSON_GetObjectItem(cJSON_GetArrayItem(sequence, position++), "track");
-    const char *id = str(track, "id");
-    char numeric[40];
-    if (!*id) { snprintf(numeric, sizeof numeric, "%.0f", cJSON_GetNumberValue(cJSON_GetObjectItem(track, "id"))); id = numeric; }
-    if (!*id || !strcmp(id, "0") || strspn(id, "0123456789:") != strlen(id)) return 0;
-    copy(track_id, sizeof track_id, id);
+    if (!get_track_id(track, track_id, sizeof track_id)) return 0;
+    double duration = cJSON_GetNumberValue(cJSON_GetObjectItem(track, "durationMs"));
+    duration_ms = duration > 0 && duration < 86400000 ? (unsigned)duration : 0;
+    const char *id = track_id;
     wave_log(WL_INFO, "track selected id=%s position=%d", track_id, position);
     cJSON_AddItemToArray(history, cJSON_CreateString(id));
     if (cJSON_GetArraySize(history) > 200) cJSON_DeleteItemFromArray(history, 0);
-    char name[256]; snprintf(name, sizeof name, "%s - %s", str(cJSON_GetArrayItem(cJSON_GetObjectItem(track, "artists"), 0), "name"), str(track, "title"));
-    note("Получение следующего трека…");
-    if (!download_track(id)) return 0;
+    char name[256];
+    const char *artist = str(cJSON_GetArrayItem(cJSON_GetObjectItem(track, "artists"), 0), "name");
+    const char *song = str(track, "title");
+    int n = snprintf(name, sizeof name, "%s%s%s", artist, *artist && *song ? " — " : "", song);
+    if (n <= 0) copy(name, sizeof name, "Моя волна");
+    else if ((size_t)n >= sizeof name) {
+        size_t end = sizeof name - 1;
+        do { --end; } while (end && ((unsigned char)name[end] & 0xc0) == 0x80);
+        name[end] = 0;
+    }
+    pthread_mutex_lock(&mx);
+    if (generation == gen && *token) {
+        copy(current_title, sizeof current_title, name);
+        copy(message, sizeof message, "Подготовка трека…");
+    }
+    pthread_mutex_unlock(&mx);
+    if (take_prepared(id, gen)) wave_log(WL_INFO, "prefetch hit track=%s", id);
+    else if (!download_track(id, AUDIO_FILE)) return 0;
     wave_log(WL_INFO, "fetch audio saved");
     pthread_mutex_lock(&mx);
     int valid = gen == generation && *token;
+    if (valid && !atomic_load(&fetch_cancel)) copy(message, sizeof message, "Трек готов. Выберите Custom в машине.");
     pthread_mutex_unlock(&mx);
     if (!valid || atomic_load(&fetch_cancel)) { unlink(AUDIO_FILE); wave_log(WL_INFO, "track discarded: account changed or cancelled"); return 0; }
     copy(prepared_title, sizeof prepared_title, name);
@@ -416,7 +510,8 @@ static void *fetch_main(void *arg) {
 }
 int wave_next(char *title, unsigned size, int (*pump)(void), int *command) {
     struct fetch_job job = {0}; pthread_t thread;
-    atomic_store(&fetch_cancel, 0); *command = 0;
+    if (!ahead.started) atomic_store(&fetch_cancel, 0);
+    *command = 0;
     int error = pthread_create(&thread, NULL, fetch_main, &job);
     if (error) { wave_log(WL_ERROR, "fetch thread create failed code=%d", error); return 0; }
     while (!atomic_load(&job.done)) {
@@ -429,7 +524,12 @@ int wave_next(char *title, unsigned size, int (*pump)(void), int *command) {
     wave_log(WL_INFO, "fetch completion observed; joining worker");
     int joined = pthread_join(thread, NULL);
     wave_log(WL_INFO, "fetch joined code=%d ok=%d command=%d", joined, job.ok, *command);
-    if (*command) { active = 0; unlink(AUDIO_FILE); return 0; }
+    if (!job.ok || *command || wave_cancelled()) {
+        pthread_mutex_lock(&mx);
+        current_title[0] = 0;
+        pthread_mutex_unlock(&mx);
+    }
+    if (*command || atomic_load(&fetch_cancel)) { active = 0; unlink(AUDIO_FILE); return 0; }
     if (job.ok) copy(title, size, job.title);
     return job.ok;
 }
@@ -451,19 +551,20 @@ void wave_started(void) {
         wave_log(WL_INFO, "playback started track=%s", track_id);
 #ifndef WAVE_STREAM_SOURCE
         feedback("trackStarted");
+        prefetch();
 #endif
     }
 }
 void wave_progress(double seconds) { played = seconds; int step = (int)seconds / 10; if (step != progress_step) { progress_step = step; wave_log(WL_DEBUG, "playback progress track=%s played=%.2f", track_id, seconds); } }
 void wave_finished(int skipped) {
-    if (active) {
+    if (active && played > 0) {
         wave_log(WL_INFO, "playback ended track=%s skipped=%d played=%.2f", track_id, skipped, played);
 #ifndef WAVE_STREAM_SOURCE
         if (same_account()) feedback(skipped ? "skip" : "trackFinished");
 #endif
     }
     pthread_mutex_lock(&mx);
-    if (*current_title && !strcmp(message, playing_message))
+    if (*current_title && generation == session_generation && *token)
         copy(message, sizeof message, "Ожидание музыки");
     current_title[0] = 0;
     pthread_mutex_unlock(&mx);
@@ -508,7 +609,7 @@ static int header(const char *req, const char *name, char *out, size_t size) {
 static struct sockaddr_in control_address(void) {
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
-    address.sin_port = htons(9112);
+    address.sin_port = htons(9132);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     return address;
 }
@@ -542,7 +643,14 @@ static cJSON *web_api(const char *path, cJSON *body) {
 #ifdef WAVE_STREAM_SOURCE
         cJSON_AddBoolToObject(out, "sourceOnly", 1);
 #endif
-        pthread_mutex_lock(&mx); cJSON_AddBoolToObject(out, "authorized", *token != 0 && !auth_invalid); cJSON_AddStringToObject(out, "title", current_title); cJSON_AddStringToObject(out, "message", message); pthread_mutex_unlock(&mx);
+        pthread_mutex_lock(&mx);
+        cJSON_AddBoolToObject(out, "authorized", *token != 0 && !auth_invalid);
+        cJSON_AddBoolToObject(out, "hasAccount", *token != 0);
+        cJSON_AddNumberToObject(out, "volume", output_volume);
+        int away = !output_on && !strcmp(message, playing_message);
+        cJSON_AddStringToObject(out, "title", away ? "" : current_title);
+        cJSON_AddStringToObject(out, "message", away ? "Выберите Custom в машине." : message);
+        pthread_mutex_unlock(&mx);
     } else if (!strcmp(path, "/api/diagnostics")) {
         char *logs = wave_log_snapshot();
         cJSON_AddStringToObject(out, "log", logs ? logs : ""); free(logs);
@@ -560,8 +668,11 @@ static cJSON *web_api(const char *path, cJSON *body) {
         if (!*str(j, "device_code")) cJSON_AddStringToObject(out, "error", "Яндекс не выдал код устройства.");
         else {
             copy(device_code, sizeof device_code, str(j, "device_code"));
-            poll_interval = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(j, "interval")); if (poll_interval < 5) poll_interval = 5;
-            device_deadline = time(NULL) + (int)cJSON_GetNumberValue(cJSON_GetObjectItem(j, "expires_in")); poll_after = 0;
+            double interval = cJSON_GetNumberValue(cJSON_GetObjectItem(j, "interval"));
+            double lifetime = cJSON_GetNumberValue(cJSON_GetObjectItem(j, "expires_in"));
+            poll_interval = interval >= 5 && interval <= 3600 ? (int)interval : 5;
+            device_deadline = time(NULL) + (lifetime >= 1 && lifetime <= 86400 ? (int)lifetime : 600);
+            poll_after = 0;
             cJSON_AddStringToObject(out, "code", str(j, "user_code")); cJSON_AddStringToObject(out, "url", "https://ya.ru/device"); cJSON_AddNumberToObject(out, "interval", poll_interval);
             wave_log(WL_INFO, "device authorization started interval=%d", poll_interval);
         }
@@ -594,7 +705,7 @@ static cJSON *web_api(const char *path, cJSON *body) {
     } else if (!strcmp(path, "/api/command")) {
         const char *cmd = str(body, "command");
         int volume = !strncmp(cmd, "vol ", 4) && strlen(cmd) >= 5 && strlen(cmd) <= 7 && strspn(cmd + 4, "0123456789") == strlen(cmd + 4) && atoi(cmd + 4) <= 100;
-        if (strcmp(cmd, "next") && strcmp(cmd, "pause") && strcmp(cmd, "resume") && !volume) cJSON_AddStringToObject(out, "error", "Неизвестная команда.");
+        if (strcmp(cmd, "next") && !volume) cJSON_AddStringToObject(out, "error", "Неизвестная команда.");
         else if (!send_command(cmd)) cJSON_AddStringToObject(out, "error", "Не удалось передать команду проигрывателю.");
     } else cJSON_AddStringToObject(out, "error", "Неизвестный адрес.");
     return out;
@@ -653,6 +764,7 @@ int wave_init(void) {
     if (curl_error) { wave_log(WL_ERROR, "curl initialization failed code=%d", (int)curl_error); goto fail; }
     curl_initialized = 1;
     wave_log(WL_INFO, "init stage=curl ready");
+    unlink(NEXT_FILE);
     if (unlink(WAVE_DIR "/web-code.txt") && errno != ENOENT)
         wave_log(WL_WARN, "legacy web code file cleanup failed errno=%d", errno);
     FILE *f = fopen(TOKEN_FILE, "r");
@@ -698,6 +810,8 @@ fail:
 }
 void wave_shutdown(void) {
     int join_web = atomic_exchange(&running, 0);
+    join_prepare();
+    unlink(NEXT_FILE);
     if (server_fd >= 0) shutdown(server_fd, SHUT_RDWR);
     if (join_web) pthread_join(web_thread, NULL);
     if (server_fd >= 0) { close(server_fd); server_fd = -1; }

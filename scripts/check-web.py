@@ -82,11 +82,14 @@ with tempfile.TemporaryDirectory() as work:
         assert json.loads(request('/api/status')[1])['authorized'] is True
         assert b'dummy-test-token' not in request('/api/status')[1]
         assert (work / 'wave-token.json').stat().st_mode & 0o777 == 0o600
+        for removed in ('pause', 'resume'):
+            assert request('/api/command', {'command': removed})[0] == 400
+            assert ('data-cmd="' + removed + '"') not in request('/')[1].decode()
         assert request('/api/command', {'command': 'stop'})[0] == 400
         assert request('/api/command', {'command': 'vol 101'})[0] == 400
         assert request('/api/command', {'command': 'vol ' + '9'*2000})[0] == 400
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
-            receiver.bind(('127.0.0.1', 9112))
+            receiver.bind(('127.0.0.1', 9132))
             receiver.settimeout(2)
             assert request('/api/command', {'command': 'next'})[0] == 200
             assert receiver.recv(100) == b'next'

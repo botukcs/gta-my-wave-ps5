@@ -1,5 +1,6 @@
 *.elf
 !release/gta-my-wave-1.0.0.elf
+!release/gta-my-wave-1.0.1.elf
 *.o
 *.d
 .deps/
@@ -8,5 +9,7 @@ src/player/wave_assets.h
 *.log
 *.mp3
 wave-token.json
+wave-token.json.tmp
+*.mp3.tmp
 web-code.txt
 __pycache__/

@@ -30,7 +30,6 @@
 #include "../svc/svc_inject.h"
 
 #define DIR_      WAVE_DIR
-#define LOCK_PORT 9118
 #define MAXT      4096
 #define CHUNK     2048
 #ifdef WAVE_NATIVE
@@ -103,7 +102,7 @@ static void pkt(uint8_t type, const void *data, int bytes) {
     game_native_packet(type, data, bytes); return;
 #endif
     static uint8_t b[sizeof(struct vr_hdr) + PKT * 4];
-    struct vr_hdr h = {{'V', 'R', 'A', 'D'}, type, 0, 0, g_seq++};
+    struct vr_hdr h = {{'M', 'W', '0', '1'}, type, 0, 0, g_seq++};
     memcpy(b, &h, sizeof h);
     if (bytes) memcpy(b + sizeof h, data, bytes);
     sendto(g_sock, b, sizeof h + bytes, 0, (struct sockaddr *)&g_to, sizeof g_to);
@@ -113,18 +112,24 @@ static void pkt_begin(pid_t game_pid) {
     (void)game_pid; return;
 #endif
     static uint8_t b[sizeof(struct vr_hdr)];
-    struct vr_hdr h = {{'V', 'R', 'A', 'D'}, 1, 0, 0, (uint32_t)game_pid};
+    struct vr_hdr h = {{'M', 'W', '0', '1'}, 1, 0, 0, (uint32_t)game_pid};
     memcpy(b, &h, sizeof h);
     sendto(g_sock, b, sizeof h, 0, (struct sockaddr *)&g_to, sizeof g_to);
 }
-static void set_volume(int v) { uint32_t u = v < 0 ? 0 : v > 100 ? 100 : (uint32_t)v; pkt(5, &u, 4); }
+static void set_volume(int v) {
+    uint32_t u = v < 0 ? 0 : v > 100 ? 100 : (uint32_t)v;
+    wave_set_volume((int)u);
+    pkt(5, &u, 4);
+}
 static void write_nowplaying(const char *name) {
-    FILE *f = fopen(DIR_ "/nowplaying.txt", "w");
-    if (f) { fprintf(f, "%.30s", name); fclose(f); }
-    if (game_has_bridge()) return;
     char buf[64];
     memset(buf, 0, sizeof buf);
-    snprintf(buf, sizeof buf, "%.63s", name);
+    size_t n = strlen(name);
+    if (n >= sizeof buf) {
+        n = sizeof buf - 1;
+        while (n && ((unsigned char)name[n] & 0xc0) == 0x80) --n;
+    }
+    memcpy(buf, name, n);
     pkt(10, buf, 64);
 }
 
@@ -155,24 +160,13 @@ static void drain_service_log(void) {
 // ---------------- settings + playlist ----------------
 static int g_shuffle = 1, g_volume = 35;
 static double g_target = -12;                    /* loudness=: LUFS every song is levelled to (0 = off) */
-static int g_user_pause;
 static int g_use_tags = 1;                        /* tags=0: song names from file names only */
 static int g_widget;
 static void load_settings(void) {
     FILE *f = fopen(DIR_ "/radio.txt", "r");
     if (!f) {
         if ((f = fopen(DIR_ "/radio.txt", "w"))) {
-            fprintf(f, "# GTA6-FM settings.\n"
-                       "# Put music (mp3/flac/wav/ogg) in /data/gta6-fm/ or USB:/radio/\n"
-                       "# Add stations in /data/gta6-fm/stations.txt\n"
-                       "shuffle=1\n"
-                       "volume=35\n"
-                       "# loudness=-12: normalize all songs to -12 LUFS (0 = off)\n"
-                       "loudness=-12\n"
-                       "# tags=1: read song tags (Artist - Title); 0: file names only\n"
-                       "tags=1\n"
-                       "# autostart=0: wait for Custom station in wheel; 1: play right away\n"
-                       "autostart=0\n");
+            fprintf(f, "# GTA My Wave\nvolume=35\nloudness=-12\n");
             fclose(f);
         }
         return;
@@ -189,38 +183,10 @@ static void load_settings(void) {
     }
     fclose(f);
 }
-static void load_buttons(void) {
-    FILE *f = fopen(DIR_ "/buttons.txt", "r");
-    if (!f) {
-        if ((f = fopen(DIR_ "/buttons.txt", "w"))) {
-            fprintf(f, "# GTA6-FM button mapping.\n"
-                       "# Format: action=BUTTON+BUTTON\n"
-                       "# Buttons: UP DOWN LEFT RIGHT L1 R1 TRIANGLE CIRCLE CROSS SQUARE\n"
-                       "menu_toggle=R1+DOWN\n"
-                       "pause=R1+CIRCLE\n"
-                       "next=R1+RIGHT\n"
-                       "prev=R1+LEFT\n");
-            fclose(f);
-        }
-        return;
-    }
-    char l[128];
-    while (fgets(l, sizeof l, f)) {
-        size_t len = strlen(l);
-        while (len && (l[len - 1] == '\n' || l[len - 1] == '\r')) l[--len] = 0;
-        if (!len || l[0] == '#') continue;
-        char *eq = strchr(l, '=');
-        if (!eq) continue;
-        *eq = 0;
-        game_set_button(l, eq + 1);
-    }
-    fclose(f);
-    L("buttons: loaded from buttons.txt");
-}
 static void save_settings(void) {
     FILE *f = fopen(DIR_ "/radio.txt", "w");
     if (!f) return;
-    fprintf(f, "# GTA6-FM settings.\n"
+    fprintf(f, "# GTA My Wave\n"
                "shuffle=%d\n"
                "volume=%d\n"
                "loudness=%g\n"
@@ -848,8 +814,7 @@ static int settings_event(int ev) {
             changed = 1;
             break;
         case 4:
-            cover_init();
-            ov_reload_icons();
+                    ov_reload_icons();
             L("Covers rescanned");
             notify("Covers rescanned");
             changed = 1;
@@ -875,8 +840,7 @@ static int settings_event(int ev) {
             changed = 1;
             break;
         case 4:
-            cover_init();
-            ov_reload_icons();
+                    ov_reload_icons();
             L("Covers rescanned");
             notify("Covers rescanned");
             changed = 1;
@@ -1198,7 +1162,7 @@ static int menu_event(int ev) {
 }
 
 // ---------------- commands ----------------
-enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_RELOAD };
+enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_RELOAD, C_RETUNE };
 static int g_paused;
 static int g_auto_pause;
 static int g_custom_active;
@@ -1211,18 +1175,15 @@ static int g_svc_lost;
 static int g_game_ok;
 static double g_gpoll, g_vpoll;
 static void apply_pause(void) {
-    int eff = g_user_pause || g_auto_pause;
+    int eff = g_auto_pause;
     if (eff == g_paused) return;
     g_paused = eff;
-    L("apply_pause: %s (user=%d auto=%d)", eff ? "PAUSE" : "RESUME", g_user_pause, g_auto_pause);
+    wave_set_output(!eff);
+    L("Custom output: %s", eff ? "off" : "on");
     pkt(eff ? 6 : 7, NULL, 0);
     if (eff) {
         char empty[64] = {0};
         pkt(10, empty, 64);
-        if (g_custom_active) game_update_name(NULL);
-    } else if (!eff && g_title[0]) {
-        write_nowplaying(g_title);
-        game_update_name(g_title);
     }
 }
 static void apply_mode(void) {
@@ -1238,7 +1199,15 @@ static double g_readd_t;
 static int g_reload_pending;
 static int poll_game(void) {
     double t = now_s();
-    double interval = g_menu_open ? 0.016 : (game_has_bridge() ? 0.05 : 0.25);
+    static double pad_time;
+    if (g_custom_active && t - pad_time >= 0.04) {
+        pad_time = t;
+        if (game_poll_pad() && game_poll_custom() == 1) {
+            wave_log(WL_INFO, "Custom next source=DualSense");
+            return C_NEXT;
+        }
+    }
+    double interval = 0.125;
     if (t - g_gpoll < interval) return C_NONE;
     g_gpoll = t;
 
@@ -1250,7 +1219,7 @@ static int poll_game(void) {
         if (!game_alive()) return C_STOP;
     }
 #else
-    if (g_game_ok && t - g_vpoll >= 0.25) {
+    if (g_game_ok && t - g_vpoll >= 0.125) {
         g_vpoll = t;
         if (!game_alive()) {
             L("game process died — stopping playback");
@@ -1265,9 +1234,10 @@ static int poll_game(void) {
         int was_custom = g_custom_active;
         apply_mode();
         if (g_custom_active && !was_custom) {
-            L("Custom station selected -> resume");
+            game_reset_pad();
+            wave_log(WL_INFO, "Custom selected");
         } else if (!g_custom_active && was_custom) {
-            L("Custom station deselected -> pause");
+            wave_log(WL_INFO, "Custom deselected");
         }
         { static uint32_t prev_sh; uint32_t sh = game_current_station_hash();
           if (sh != prev_sh) {
@@ -1283,125 +1253,19 @@ static int poll_game(void) {
     if (!g_game_ok) { static int gk; if (!gk) { gk=1; ov_diag("game:NOT-ok"); } return C_NONE; }
     { static int gk2; if (!gk2) { gk2=1; ov_diag("game:ok-poll"); } }
 
-    /* close any stale PUI overlay from previous instance */
-    static int startup_clear;
-    if (!startup_clear) { startup_clear = 1; send_menu_state(0); }
-
-    int mev = game_menu_poll(g_menu_open);
-
-    if (mev == GMENU_TOGGLE) {
-        g_menu_open = !g_menu_open;
-        if (g_menu_open) {
-            ov_load_themes();
-            ov_reload_icons();
-            g_menu_sel = 0;
-            g_pending_cat = g_cur_cat;
-            g_browse_used = 0;
-            send_menu_state(1);
-            menu_build(); ov_set_text(g_menu_text);
-            ov_set_now_playing(g_cats[g_cur_cat].name, g_title);
-            if (game_has_bridge()) {
-                g_tab = OV_TAB_FOLDERS;
-                g_folder_sel = g_cur_cat;
-                ov_set_tab(g_tab);
-                build_folders();
-            }
-            ov_set_visible(1);
-            ov_render_frame();
-            ov_diag("menu:open");
-            L("menu opened");
-        } else {
-            send_menu_state(0);
-            ov_set_visible(0);
-            ov_set_folders(NULL, 0, 0);
-            ov_set_browse(NULL, 0, 0, 0, NULL);
-            if (g_pending_cat != g_cur_cat && !g_browse_used) {
-                reload_playlist(g_pending_cat);
-                L("category: %s (%d tracks)", g_cats[g_cur_cat].name, g_nt);
-                g_reload_pending = 1;
-            }
-            save_settings();
-            L("menu closed");
-        }
-        return C_NONE;
-    }
-    if (mev == GMENU_QUICK_PAUSE) {
-        g_user_pause = !g_user_pause;
-        apply_pause();
-        if (g_user_pause) {
-            ov_deactivate();
-        }
-        L("quick pause: %s", g_user_pause ? "paused" : "resumed");
-        return C_NONE;
-    }
-    if (g_menu_open) {
-        static double g_hb_t;
-        double now_hb = now_s();
-        if (now_hb - g_hb_t >= 0.1) {
-            g_hb_t = now_hb;
-            send_menu_state(1);
-            menu_build(); ov_set_text(g_menu_text);
-            ov_set_now_playing(g_cats[g_cur_cat].name, g_title);
-            if (game_has_bridge()) push_tab_data();
-            ov_render_frame();
-        }
-        if (mev) {
-            int mrc = menu_event(mev);
-            /* song selected in browse — play it, keep menu open */
-            if (g_browse_play >= 0) {
-                if (g_browse_play >= g_nt) g_browse_play = 0;
-                g_reload_pending = 0;
-                g_browse_used = 1;
-                g_cur = g_browse_play;
-                browse_push();
-                L("browse: play track %d (menu stays open)", g_browse_play);
-                return C_NEXT;
-            }
-            if (mrc < 0) {
-                g_menu_open = 0;
-                send_menu_state(0);
-                ov_set_visible(0);
-                ov_set_folders(NULL, 0, 0);
-                ov_set_browse(NULL, 0, 0, 0, NULL);
-                if (g_pending_cat != g_cur_cat && !g_browse_used) {
-                    reload_playlist(g_pending_cat);
-                    L("category: %s (%d tracks)", g_cats[g_cur_cat].name, g_nt);
-                    g_reload_pending = 1;
-                }
-                save_settings();
-                L("menu closed (save)");
-            }
-        }
-        return C_NONE;
-    }
-
-#ifdef WAVE_NATIVE
-    { static double named; if (t - named >= 1.0) { named = t; game_update_name(g_title); } }
-#else
-    if (g_custom_active && !g_paused) game_update_name(g_title);
-#endif
-    { static int wd; if (wd<3) { wd++; L("ov-diag: wid=%d paused=%d auto_p=%d", g_widget, g_paused, g_auto_pause); } }
-    if (g_widget && !g_paused) {
-        static double g_wt;
-        if (t - g_wt >= 0.15) {
-            g_wt = t;
-            ov_set_now_playing(g_cats[g_cur_cat].name, g_title);
-            ov_render_widget();
-        }
-    }
-    {
-        int pad = game_poll_pad();
-        if (pad == 1) return C_NEXT;
-        if (pad == -1) return C_PREV;
-    }
+    // The unified player has no local library menu or GPU bridge.
 #ifndef WAVE_NATIVE
     if (t - g_readd_t >= 10.0) {
         g_readd_t = t;
-        if (game_check_readd()) {
-            for (int retry = 0; retry < 15; retry++) {
-                if (game_add_custom() == 0) break;
-                usleep(2000000);
-            }
+        int check = game_check_readd();
+        if (check < 0) {
+            wave_log(WL_ERROR, "Custom resources changed; stopping output");
+            return C_STOP;
+        }
+        if (check) {
+            int status = game_add_custom();
+            if (status == -2) return C_STOP;
+            if (status) g_readd_t = t - 8.0;
         }
     }
 #endif
@@ -1410,15 +1274,14 @@ static int poll_game(void) {
 static double g_cmd_t;
 static int g_ctl = -1;
 static int do_cmd(const char *c) {
-    if (!strncmp(c, "next", 4)) return C_NEXT;
-    if (!strncmp(c, "prev", 4)) return C_PREV;
-    if (!strncmp(c, "stop", 4)) return C_STOP;
-    if (!strncmp(c, "pause", 5)) { g_user_pause = 1; apply_pause(); }
-    else if (!strncmp(c, "resume", 6)) {
-        g_user_pause = 0;
-        apply_mode();
+    if (!strcmp(c, "next")) return C_NEXT;
+    if (!strcmp(c, "stop")) return C_STOP;
+    if (!strncmp(c, "vol ", 4) && c[4] && strlen(c + 4) <= 3 &&
+        strspn(c + 4, "0123456789") == strlen(c + 4) && atoi(c + 4) <= 100) {
+        g_volume = atoi(c + 4);
+        set_volume(g_volume);
+        save_settings();
     }
-    else if (!strncmp(c, "vol", 3)) { g_volume = atoi(c + 3); set_volume(g_volume); save_settings(); }
     return C_NONE;
 }
 static void do_diag(struct sockaddr_in *from, socklen_t fl) {
@@ -1436,7 +1299,7 @@ static void do_diag(struct sockaddr_in *from, socklen_t fl) {
     int n = snprintf(d, sizeof d,
         "=== GTA6-FM diag ===\n"
         "uptime: %.0fs\n"
-        "state: %s (user_pause=%d auto_pause=%d)\n"
+        "state: %s\n"
         "track: %d/%d  \"%s\"\n"
         "playlist: %d total (%d local, %d streams), shuffle=%d\n"
         "volume: %d\n"
@@ -1448,7 +1311,7 @@ static void do_diag(struct sockaddr_in *from, socklen_t fl) {
         "decode errors: %d\n"
         "svc lost count: %d\n",
         up,
-        g_paused ? "paused" : "playing", g_user_pause, g_auto_pause,
+        g_paused ? "paused" : "playing",
         g_cur + 1, g_nt, g_title,
         g_nt, g_nt - ns, ns, g_shuffle,
         g_volume,
@@ -1473,6 +1336,8 @@ static void do_diag(struct sockaddr_in *from, socklen_t fl) {
     } else {
         n += snprintf(d + n, sizeof d - n, "--- svc log: (empty) ---\n");
     }
+    if (n < 0) return;
+    if ((size_t)n >= sizeof d) n = sizeof d - 1;
     sendto(g_ctl, d, n, 0, (struct sockaddr *)from, fl);
     L("diag requested, replied %d bytes", n);
 }
@@ -1485,7 +1350,6 @@ static int poll_cmd(void) {
     while (r == C_NONE && g_ctl >= 0 && (n = recvfrom(g_ctl, c, sizeof c - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &fl)) > 0) {
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
-        L("ctl: %s", c);
         if (!strncmp(c, "status", 6)) {
             char a[400];
             int m = snprintf(a, sizeof a, "%s %d/%d vol %d %s",
@@ -1508,6 +1372,7 @@ static int poll_cmd(void) {
     if (!fgets(c, sizeof c, f)) c[0] = 0;
     fclose(f);
     unlink(DIR_ "/cmd.txt");
+    c[strcspn(c, "\r\n")] = 0;
     return do_cmd(c);
 }
 
@@ -1634,33 +1499,44 @@ static void load_loudness(void) {
     L("loudness: target %.1f LUFS, %d cached + %d replaygain of %d songs", g_target, hit, rg_hit, g_nt);
 }
 
+static double away_seconds;
 static int wait_room(void) {
+    double away = 0;
     for (;;) {
         int c = poll_cmd();
         if (!c) c = poll_game();
         if (c) return c;
+        if (wave_cancelled()) return C_NEXT;
         if (g_paused) {
-            /* still poll game state so we detect vehicle entry and menu */
-            if (!c) poll_game();
-            meter_step(); usleep(20000); continue;
+            if (!away) away = now_s();
+            usleep(40000);
+            continue;
+        }
+        if (away) {
+            away_seconds = now_s() - away;
+            return C_RETUNE;
         }
         long q = ping();
         if (q < 0) {
             g_svc_lost++;
-            if (g_svc_lost <= 3 || (g_svc_lost % 100) == 0)
+            if (g_svc_lost <= 3)
                 L("ping failed (svc_lost=%d)", g_svc_lost);
 #ifdef WAVE_NATIVE
             usleep(100000); continue;
 #else
-            return C_NONE;
+            if (g_svc_lost >= 5) {
+                wave_log(WL_ERROR, "speaker stopped responding");
+                return C_STOP;
+            }
+            continue;
 #endif
         }
+        g_svc_lost = 0;
         #ifdef WAVE_NATIVE
         if (q >= 0 && q < 14400) return C_NONE;
 #else
         if (q < HIGH) return C_NONE;
 #endif
-        meter_step();
         usleep(20000);
     }
 }
@@ -1680,20 +1556,10 @@ static int play(const char *path) {
     }
     g_tracks_played++;
     if (!wave_active()) title_of(path, g_title, sizeof g_title);
-    if (!cover_load_for_track(path) && !cover_load_for_track_name(g_song_ar, g_song_ti)) {
-        const char *bn = strrchr(path, '/');
-        char stem[128];
-        snprintf(stem, sizeof stem, "%s", bn ? bn + 1 : path);
-        char *dot = strrchr(stem, '.'); if (dot) *dot = 0;
-        char *num = stem;
-        while (*num && (*num == ' ' || (*num >= '0' && *num <= '9') || *num == '.')) num++;
-        if (*num) cover_load_for_track_name(NULL, num);
-    }
-    if (!g_paused)
-        write_nowplaying(g_title);
     g_lvl = track_gain(g_cur);
     L("playing %s (%u Hz, %u ch) level %.2f", path, rate, ch, g_lvl);
-    unsigned long long total_frames = vr_length(d);
+    unsigned ms = wave_duration_ms();
+    unsigned long long total_frames = ms ? (unsigned long long)ms * rate / 1000 : vr_length(d);
     int total_s = rate ? (int)(total_frames / rate) : 0;
     wave_log(WL_INFO, "decoder ready rate=%u channels=%u duration_s=%d", rate, ch, total_s);
     unsigned long long decoded_frames = 0;
@@ -1707,7 +1573,9 @@ static int play(const char *path) {
     if (rs_open(&rs, rate, CHUNK)) { L("cannot play %u Hz", rate); wave_log(WL_ERROR, "resampler initialization failed rate=%u", rate); vr_close(d); return C_NEXT; }
     int k = 0, end = 0, cmd = C_NONE;
     double wave_sent = 0;
-    int wave_begun = 0;
+    int wave_begun = 0, announced = 0;
+    double air_position = 0;
+decode:
     while (!end) {
         long got = vr_read(d, in, CHUNK);
         if (got > 0) {
@@ -1724,7 +1592,9 @@ static int play(const char *path) {
         else { rs_flush(&rs); end = 1; }
         for (int n; (n = rs_pull(&rs, outf + 2 * k, PKT - k)) > 0;) {
             if ((k += n) == PKT) {
-                if ((cmd = wait_room())) goto done;
+                if ((cmd = wait_room()) && (cmd != C_RETUNE || wave_begun)) goto retune;
+                cmd = C_NONE;
+                if (!announced) { write_nowplaying(g_title); announced = 1; }
                 float g0 = g_lvl, g1 = g_lvl + (track_gain(g_cur) - g_lvl) * 0.02f, peak = 0;
                 for (int j = 0; j < PKT * 2; j++) { float v = fabsf(outf[j]) * g1; if (v > peak) peak = v; }
                 if (peak * g_lim > 30000.0f) g_lim = 30000.0f / peak;
@@ -1736,12 +1606,15 @@ static int play(const char *path) {
                 if (wave_active() && !wave_begun) { wave_started(); wave_begun = 1; }
                 pkt(2, out, PKT * 4);
                 if (wave_active()) { wave_sent += PKT / 48000.0; wave_progress(wave_sent); }
+                air_position += PKT / 48000.0;
                 k = 0;
             }
         }
     }
     if (k) {
-        if ((cmd = wait_room())) goto done;
+        if ((cmd = wait_room()) && (cmd != C_RETUNE || wave_begun)) goto retune;
+        cmd = C_NONE;
+        if (!announced) { write_nowplaying(g_title); announced = 1; }
         for (int j = 0; j < k * 2; j++) {
             float v = outf[j] * g_lvl * g_lim;
             out[j] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
@@ -1751,6 +1624,20 @@ static int play(const char *path) {
             wave_sent += k / 48000.0; wave_progress(wave_sent);
         }
         pkt(2, out, k * 4);
+    }
+retune:
+    if (cmd == C_RETUNE) {
+        cmd = C_NONE;
+        air_position += away_seconds;
+        if (!total_frames || air_position >= (double)total_frames / rate) goto done;
+        decoded_frames = (unsigned long long)(air_position * rate);
+        if (vr_seek(d, decoded_frames)) goto done;
+        rs_close(&rs);
+        if (rs_open(&rs, rate, CHUNK)) goto done;
+        k = end = 0;
+        wave_log(WL_INFO, "Custom retune away=%.2f position=%.2f", away_seconds, air_position);
+        announced = 0;
+        goto decode;
     }
 done:
     ov_set_now_playing_time(0, 0);
@@ -1836,12 +1723,12 @@ int main(void) {
     if (g_ctl < 0) {
         int error = errno;
         if (error == EADDRINUSE)
-            notify("My Wave: control port 9112 is already in use");
+            notify("My Wave: control port 9132 is already in use");
         else
             notify("My Wave: cannot open control socket (errno %d)", error);
         return 1;
     }
-    mkdir(DIR_, 0777);
+    mkdir(DIR_, 0700);
     mkdir(DIR_ "/icons", 0777);
     { struct stat st;
       if (stat(DIR_ "/icons/Radio.png", &st) != 0) {
@@ -1858,25 +1745,24 @@ int main(void) {
     { int one = 1; setsockopt(g_logsock, SOL_SOCKET, 0x0004/*SO_REUSEADDR*/, &one, sizeof one);
       setsockopt(g_logsock, SOL_SOCKET, 0x0200/*SO_REUSEPORT*/, &one, sizeof one);
       struct sockaddr_in la; memset(&la, 0, sizeof la);
-      la.sin_family = AF_INET; la.sin_port = htons(9119); la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      if (bind(g_logsock, (struct sockaddr *)&la, sizeof la)) { L("log relay port 9119 busy"); close(g_logsock); g_logsock = -1; } }
+      la.sin_family = AF_INET; la.sin_port = htons(9137); la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (bind(g_logsock, (struct sockaddr *)&la, sizeof la)) { L("log relay port 9137 busy"); close(g_logsock); g_logsock = -1; } }
 
     if (wave_init()) { notify("My Wave: web server failed"); return 1; }
     notify("My Wave web: http://<PS5-IP>:%u", wave_web_port());
     load_settings();
-    load_buttons();
+    if (g_volume < 0 || g_volume > 100) g_volume = 35;
+    wave_set_volume(g_volume);
 #ifdef WAVE_NATIVE
     g_widget = 0;
 #endif
     ov_set_widget(g_widget);
-    cover_init();
     scan_categories();
     L("%d categories:", g_ncat);
     for (int c = 0; c < g_ncat; c++)
         L("  [%d] %s (type %d)", c, g_cats[c].name, g_cats[c].type);
-    int resume_track = 0;
-    if (!resume_track) reload_playlist(0);
-    if (!g_nt) { L("no music or stations found in " DIR_); return 1; }
+    reload_playlist(0);
+    if (!g_nt || !g_tracks[0]) { L("playlist initialization failed"); wave_shutdown(); return 1; }
     { int ns = 0; for (int j = 0; j < g_nt; j++) if (vr_is_stream(url_of(g_tracks[j]))) ns++;
       L("%d tracks (%d local, %d stations), shuffle %d, volume %d",
         g_nt, g_nt - ns, ns, g_shuffle, g_volume);
@@ -1888,18 +1774,16 @@ int main(void) {
     }
     /* Wave tracks are transient and are never scanned into the local library. */
 
-#ifndef WAVE_NATIVE
-    if (vr_inject_service(Ls) < 0) { L("speaker service could not start"); wave_log(WL_ERROR, "speaker service injection failed"); wave_shutdown(); return 1; }
-
-#endif
-    // game integration: wait for GTA VI, inject Custom station, install caves
+    // Wait for GTA VI before starting the service.
     L("waiting for GTA VI...");
     for (;;) {
         int game_status = game_init(L);
-        if (game_status == 0) { wave_log(WL_INFO, "game process attached"); break; }
+        if (game_status == 0) { wave_log(WL_INFO, "game process attached VI-Patch=%d", game_coexist_info() & 1); break; }
+        if (game_status < -1) wave_log(WL_ERROR, "game compatibility check failed code=%d", game_status);
 #ifdef WAVE_UNIFIED
-        if (game_status == -2) {
-            notify("My Wave: restart GTA without other game payloads");
+        if (game_status == -4) { notify("My Wave: stop the previous radio player"); wave_shutdown(); return 1; }
+        if (game_status == -2 || game_status == -3) {
+            notify(game_status == -3 ? "My Wave: set Custom radio=0 in vipatch.txt and restart GTA" : "My Wave: MVFG radio conflict");
             wave_shutdown();
             return 1;
         }
@@ -1921,74 +1805,56 @@ int main(void) {
             }
         }
     }
-    if (game_has_bridge()) {
-        L("game: MVFG detected, waiting for bridge init...");
-        notify("Waiting for MVFG bridge...");
-        game_wait_bridge();
-    }
+#ifndef WAVE_NATIVE
+    if (vr_inject_service(Ls) < 0) { notify("My Wave: audio service unavailable"); wave_log(WL_ERROR, "speaker service injection failed"); wave_shutdown(); return 1; }
+
+#endif
 
     L("game: waiting for radio wheel...");
 
     for (int retry = 0; retry < 30; retry++) {
         int added = game_add_custom();
         if (added == 0) break;
-#ifdef WAVE_NATIVE
         if (added == -2 || retry == 29) {
-            notify("My Wave: native station installation failed; see radio.log");
-            game_cleanup_caves(); wave_shutdown(); return 1;
+            wave_log(WL_ERROR, "Custom setup failed code=%d attempt=%d", added, retry + 1);
+            notify(added == -2 ? "My Wave: Custom radio conflict" : "My Wave: radio wheel unavailable");
+            vr_stop_service(); wave_shutdown(); return 1;
         }
-#endif
-        if (retry == 29) L("game: could not inject Custom station after 60s");
         usleep(2000000);
     }
     if (game_install_caves() == 0) {
         g_game_ok = 1;
         int co = game_coexist_info();
-        if (co & 1) L("game: coexistence — VI-Patch detected, reusing caves");
-        if (co & 2) L("game: coexistence — MVFG detected, clone relocated, caves skipped");
+        if (co & 1) L("game: coexistence — VI-Patch detected, its radio disabled");
         L("game: radio wheel + caves installed");
         game_dump_stations();
-        notify(co ? "FM injected (coexist)" : "FM injected");
+        notify("My Wave: Custom | L3 + Right = next");
     } else {
 #ifdef WAVE_NATIVE
         notify("My Wave: native mixer installation failed"); game_cleanup_caves(); wave_shutdown(); return 1;
 #endif
-        L("game: station unavailable, playback stays paused");
-        notify("My Wave: Custom unavailable, playback paused");
+        wave_log(WL_ERROR, "Custom audio setup failed");
+        notify("My Wave: Custom unavailable");
+        game_cleanup_caves(); vr_stop_service(); wave_shutdown(); return 1;
     }
 
     g_sock = socket(AF_INET, SOCK_DGRAM, 0);
     struct timeval tv = {.tv_sec = 0, .tv_usec = 200 * 1000};
-    setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (g_sock < 0 || setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv)) {
+        wave_log(WL_ERROR, "speaker socket failed errno=%d", errno);
+        game_cleanup_caves(); vr_stop_service(); wave_shutdown(); return 1;
+    }
     memset(&g_to, 0, sizeof g_to);
     g_to.sin_family = AF_INET;
-    g_to.sin_port = htons(9110);
+    g_to.sin_port = htons(9130);
     g_to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     set_volume(g_volume);
     pkt_begin(game_get_pid() > 0 ? game_get_pid() : 0);
     L("BEGIN sent with game pid %d", (int)game_get_pid());
     apply_mode();
 
-    int i = resume_track > 0 ? resume_track - 1 : 0;
     for (;;) {
-        if (g_browse_play >= 0 && g_browse_play < g_nt) {
-            i = g_browse_play;
-            g_browse_play = -1;
-            g_reload_pending = 0;
-            pkt(8, NULL, 0);
-            g_user_pause = 0;
-            apply_mode();
-            L("browse: jumping to track %d", i);
-        } else if (g_browse_play >= g_nt) {
-            L("browse: index %d out of range (nt=%d), clearing", g_browse_play, g_nt);
-            g_browse_play = -1;
-        }
-        if (i >= g_nt) i = 0;
-        g_cur = i;
-        save_resume();
-        const char *turl = url_of(g_tracks[i]);
-        title_of(g_tracks[i], g_title, sizeof g_title);
-        (void)turl;
+        g_title[0] = 0;
         int c = C_NONE;
         if (wave_next(g_title, sizeof g_title, wave_pump, &c)) {
             c = play(WAVE_AUDIO);
@@ -2003,13 +1869,16 @@ int main(void) {
             }
         }
         if (c == C_STOP) break;
-        if (c == C_RELOAD) { i = 0; pkt(8, NULL, 0); continue; }
-        if (c == C_NEXT || c == C_PREV) pkt(8, NULL, 0);
-        i = c == C_PREV ? (i + g_nt - 1) % g_nt : (i + 1) % g_nt;
+        if (c == C_NEXT || c == C_PREV) {
+            pkt(8, NULL, 0);
+            char clear[64] = {0};
+            pkt(10, clear, sizeof clear);
+        }
     }
     pkt(8, NULL, 0);
     pkt(3, NULL, 0);
-    if (g_game_ok) game_cleanup_caves();
+    vr_stop_service();
+    if (g_game_ok && game_alive()) game_cleanup_caves();
     drain_service_log();
     wave_shutdown();
     return 0;

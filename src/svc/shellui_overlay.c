@@ -377,7 +377,7 @@ void *overlay_main(void *arg) {
                 if (hidden_by_timeout) hidden_by_timeout = 0;
             } else {
                 stale_count++;
-                if (stale_count >= 600 && !hidden_by_timeout) {
+                if (stale_count >= 80 && !hidden_by_timeout) {
                     hidden_by_timeout = 1;
                     MonoObject *pnl = mono_gchandle_get_target(panel_handle);
                     MonoObject *menu_pnl = menu_panel_handle
@@ -390,7 +390,7 @@ void *overlay_main(void *arg) {
                     continue;
                 }
             }
-            if (hidden_by_timeout) { usleep(500000); continue; }
+            if (hidden_by_timeout) { usleep(100000); continue; }
 
             MonoObject *pnl = mono_gchandle_get_target(panel_handle);
             MonoObject *lbl = mono_gchandle_get_target(label_handle);
