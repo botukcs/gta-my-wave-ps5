@@ -1,3 +1,5 @@
 * text=auto
 *.elf binary
 src/third_party/** -whitespace
+*.sh text eol=lf
+assets/* text eol=lf

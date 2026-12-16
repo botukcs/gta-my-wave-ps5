@@ -5,21 +5,23 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 game = (root / 'src/player/game.c').read_text(encoding='utf-8')
-start = game.index('int game_poll_custom(void) {')
-function = game[start:game.index('\n}', start) + 2]
+start = game.index('static uint64_t confirmed_vehicle;')
+end = game.index('int game_poll_custom(void) {')
+function = game[start:game.index('\n}', end) + 2]
 with tempfile.TemporaryDirectory() as work:
     work = Path(work)
     test = work / 'state.c'
     test.write_text('''
 #include <assert.h>
+#define L(...) ((void)0)
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
-enum { ST_ASSET=872, AS_OFF=1792, OBJ_RVA=0, O_VEH=8, O_CUR=16, O_RADIO_ON=24, E_ON=32, REQV=40, REQP=48 };
+enum { ST_ASSET=872, AS_OFF=1792, O_EMITTER=0xf90, OBJ_RVA=0, O_VEH=0xf98, O_CUR=0xf68, O_RADIO_ON=0x1008, E_ON=32, REQV=40, REQP=48 };
 static int g_pid=1, g_offcave_installed;
 static uint64_t g_obj=64, g_base, g_clone=256;
-static uint64_t root=64, vehicle=512, current=256;
+static uint64_t emitter=1024, root=64, vehicle=512, current=256;
 static uint8_t on=1;
 static uint64_t asset=256+AS_OFF;
 static uint64_t rq(uint64_t a) { assert(a==g_clone+ST_ASSET); return asset; }
@@ -27,9 +29,15 @@ static int fail_read;
 static int rd(uint64_t a, void *b, size_t n) {
     if (fail_read) return -1;
     if (a == OBJ_RVA) memcpy(b, &root, n);
-    else if (a == g_obj+O_VEH) memcpy(b, &vehicle, n);
-    else if (a == g_obj+O_CUR) memcpy(b, &current, n);
-    else if (a == g_obj+O_RADIO_ON) memcpy(b, &on, n);
+    else if (a == g_obj+O_CUR) {
+        assert(n == 161);
+        unsigned char *data = b;
+        memset(data, 0, n);
+        memcpy(data, &current, 8);
+        memcpy(data+40, &emitter, 8);
+        memcpy(data+48, &vehicle, 8);
+        data[160] = on;
+    }
     else return -1;
     return 0;
 }
@@ -39,7 +47,17 @@ static int prw(uint64_t a, void *b, size_t n, int w) {
 }
 ''' + function + '''
 int main(void) {
-    assert(game_poll_custom() == 1);
+    emitter=0; assert(game_poll_custom()==0);
+    emitter=1024; assert(game_poll_custom()==1);
+    emitter=0; assert(game_poll_custom()==1);
+    game_clear_vehicle(); assert(game_poll_custom()==0);
+    emitter=1024; assert(game_poll_custom()==1); emitter=0;
+    fail_read=1; assert(game_poll_custom()==-1); fail_read=0;
+    assert(game_poll_custom()==0);
+    emitter=1024; assert(game_poll_custom()==1); emitter=0;
+    vehicle=768; assert(game_poll_custom()==0);
+    vehicle=512; assert(game_poll_custom()==0);
+    emitter=1024; assert(game_poll_custom() == 1);
     asset=0; assert(game_poll_custom() == -1); asset=g_clone+AS_OFF;
     on=0; assert(game_poll_custom() == 0);
     on=1; current=768; assert(game_poll_custom() == 0);
@@ -112,8 +130,10 @@ int main(void) {
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+static int vi, player;
+static int port_state(int port) { return port == 47991 ? vi : player; }
 static uint32_t g_pad_last;
-''' + extract('static int skip_edge(') + '\n' + extract('static int radio_disabled(') + r'''
+''' + extract('static int external_radio(') + '\n' + extract('static int skip_edge(') + '\n' + extract('static int radio_disabled(') + r'''
 static int off(const char *text) {
     FILE *f = tmpfile();
     assert(f && fputs(text, f) >= 0);
@@ -123,6 +143,9 @@ static int off(const char *text) {
     return ok;
 }
 int main(void) {
+    for (vi=-1; vi<=1; ++vi)
+        for (player=-1; player<=1; ++player)
+            assert(external_radio() == (vi==1 && player==1));
     assert(!off("# Custom radio=0\n"));
     assert(off("Gyro aim=1\r\nCustom radio=0\r\n"));
     assert(off("  CUSTOM RADIO = 0 # off\n"));
@@ -165,7 +188,15 @@ int main(void) {
 #define vr_stop_service() (++stopped)
 #define vr_inject_service(log) (++services)
 #define game_install_caves() (++installs, 0)
-#define game_init(log) (probes++ < delay ? -1 : process)
+#define GAME_EXTERNAL_RADIO 1
+static int source;
+#define wave_use_source() (++source)
+#define wave_source_run() 0
+static int folder_mode, folder_runs;
+#define wave_vi_detect() folder_mode
+#define wave_vi_run() (++folder_runs,0)
+static int waiting = -1;
+#define game_init(log) (probes++ < delay ? waiting : process)
 #define game_add_custom() (attempts++ < wheel_delay ? -1 : wheel)
 #define usleep(n) (time_us += (n))
 static int g_ctl=-1, g_game_ok;
@@ -185,6 +216,15 @@ int main(void) {
     assert(launch()==1 && attempts==30 && stopped==1 && !installs && time_us==58000000);
     wheel_delay=0; wheel=-2;
     assert(launch()==1 && attempts==1 && stopped==1 && !installs);
+    process=GAME_EXTERNAL_RADIO;
+    assert(!launch() && source==1 && !services && !attempts && !installs);
+    waiting=-3; delay=6;
+    assert(!launch() && time_us==3000000 && source==2 && !services && !attempts && !installs);
+    delay=0;
+    folder_mode=2;
+    assert(!launch() && !folder_runs && !services && !installs);
+    folder_mode=1;
+    assert(!launch() && folder_runs==1 && !services && !installs);
     for (process=-4; process<=-2; ++process)
         assert(launch()==1 && !services && !attempts && !installs);
 }

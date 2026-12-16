@@ -34,11 +34,17 @@ static int poll_interval = 5;
 static char message[160] = "Войдите в Яндекс Музыку", current_title[256];
 static int output_on, output_volume = 35;
 static char prepared_title[256]; /* Worker hands this to the player through pthread_join. */
-#ifdef WAVE_STREAM_SOURCE
-static const char playing_message[] = "Передача трека радиопроигрывателю";
-#else
-static const char playing_message[] = "Воспроизведение «Моей волны»";
-#endif
+static atomic_int source_mode;
+static char vi_title[256];
+static unsigned vi_account;
+static int vi_folder;
+static const char *playing_message = "Воспроизведение «Моей волны»";
+void wave_use_source(void) {
+    pthread_mutex_lock(&mx);
+    playing_message = "Передача трека радиопроигрывателю";
+    source_mode = 1;
+    pthread_mutex_unlock(&mx);
+}
 static char session[256], batch[256], track_id[80];
 static cJSON *sequence, *history;
 static int position, active, server_fd = -1;
@@ -534,10 +540,15 @@ int wave_next(char *title, unsigned size, int (*pump)(void), int *command) {
     return job.ok;
 }
 static int same_account(void) { pthread_mutex_lock(&mx); int same = generation == session_generation && *token; pthread_mutex_unlock(&mx); return same; }
-#ifdef WAVE_STREAM_SOURCE
 int wave_source_valid(void) { return active && !atomic_load(&fetch_cancel) && same_account(); }
 const char *wave_source_audio(void) { return AUDIO_FILE; }
-#endif
+void wave_vi_status(const char *title) {
+    pthread_mutex_lock(&mx);
+    vi_folder = 1;
+    vi_account = session_generation;
+    copy(vi_title, sizeof vi_title, title ? title : "");
+    pthread_mutex_unlock(&mx);
+}
 void wave_started(void) {
     progress_step = 0;
     pthread_mutex_lock(&mx);
@@ -549,19 +560,15 @@ void wave_started(void) {
     pthread_mutex_unlock(&mx);
     if (publish) {
         wave_log(WL_INFO, "playback started track=%s", track_id);
-#ifndef WAVE_STREAM_SOURCE
-        feedback("trackStarted");
+        if (!source_mode) feedback("trackStarted");
         prefetch();
-#endif
     }
 }
 void wave_progress(double seconds) { played = seconds; int step = (int)seconds / 10; if (step != progress_step) { progress_step = step; wave_log(WL_DEBUG, "playback progress track=%s played=%.2f", track_id, seconds); } }
 void wave_finished(int skipped) {
     if (active && played > 0) {
         wave_log(WL_INFO, "playback ended track=%s skipped=%d played=%.2f", track_id, skipped, played);
-#ifndef WAVE_STREAM_SOURCE
-        if (same_account()) feedback(skipped ? "skip" : "trackFinished");
-#endif
+        if (!source_mode && same_account()) feedback(skipped ? "skip" : "trackFinished");
     }
     pthread_mutex_lock(&mx);
     if (*current_title && generation == session_generation && *token)
@@ -624,10 +631,7 @@ int wave_open_control(void) {
     return -1;
 }
 static int send_command(const char *cmd) {
-#ifdef WAVE_STREAM_SOURCE
-    (void)cmd;
-    return 0; /* The HTTP source never controls the radio client. */
-#else
+    if (source_mode) return 0;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
     struct sockaddr_in a = control_address();
@@ -635,21 +639,25 @@ static int send_command(const char *cmd) {
     int ok = sendto(s, cmd, size, 0, (void *)&a, sizeof a) == (ssize_t)size;
     close(s); wave_log(ok ? WL_INFO : WL_WARN, "control command=%s sent=%d", cmd, ok);
     return ok;
-#endif
 }
 static cJSON *web_api(const char *path, cJSON *body) {
     cJSON *out = cJSON_CreateObject();
     if (!strcmp(path, "/api/status")) {
-#ifdef WAVE_STREAM_SOURCE
-        cJSON_AddBoolToObject(out, "sourceOnly", 1);
-#endif
+        cJSON_AddBoolToObject(out, "sourceOnly", source_mode);
         pthread_mutex_lock(&mx);
         cJSON_AddBoolToObject(out, "authorized", *token != 0 && !auth_invalid);
         cJSON_AddBoolToObject(out, "hasAccount", *token != 0);
         cJSON_AddNumberToObject(out, "volume", output_volume);
         int away = !output_on && !strcmp(message, playing_message);
-        cJSON_AddStringToObject(out, "title", away ? "" : current_title);
-        cJSON_AddStringToObject(out, "message", away ? "Выберите Custom в машине." : message);
+        cJSON_AddBoolToObject(out, "viFolder", vi_folder);
+        if (vi_folder && *token && !auth_invalid) {
+            int playing = vi_account == generation && *vi_title;
+            cJSON_AddStringToObject(out, "title", playing ? vi_title : "");
+            cJSON_AddStringToObject(out, "message", playing ? "Трек открыт плеером VI-Patch" : "Выберите My Wave в радио VI-Patch.");
+        } else {
+            cJSON_AddStringToObject(out, "title", away ? "" : current_title);
+            cJSON_AddStringToObject(out, "message", away ? "Выберите Custom в машине." : message);
+        }
         pthread_mutex_unlock(&mx);
     } else if (!strcmp(path, "/api/diagnostics")) {
         char *logs = wave_log_snapshot();

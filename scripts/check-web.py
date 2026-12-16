@@ -56,6 +56,9 @@ with tempfile.TemporaryDirectory() as work:
         assert request('/api/status')[0] == 200
         assert json.loads(request('/api/status')[1])['authorized'] is False
         assert request('/api/diagnostics')[0] == 200
+        assert b'modeSwitch' not in page
+        assert request('/api/source', {'enabled': True})[0] != 200
+        assert 'nextSource' not in json.loads(request('/api/status')[1])
         assert request('/api/debug', {'enabled': True})[0] == 200
         assert request('/api/debug', {'enabled': 'yes'})[0] == 400
         assert json.loads(request('/api/diagnostics')[1])['debug'] is True

@@ -6,9 +6,19 @@ CC := $(SDK)/bin/prospero-clang
 CFLAGS := -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter -DWAVE_UNIFIED
 VERSION := $(shell awk '/define WAVE_VERSION / {gsub(/"/,"",$$3); print $$3}' src/player/wave_config.h)
 OUT := release/gta-my-wave-$(VERSION).elf
+NATIVE ?= 1
+ifeq ($(NATIVE),1)
+CFLAGS += -DWAVE_NATIVE
+
+$(OUT): src/player/native_game.inc src/player/native_cave.h
+src/player/native_cave.h: src/radioinject/ri.c src/radioinject/native.ld scripts/build-native-cave.sh
+	sh scripts/build-native-cave.sh
+else
+OUT := release/gta-my-wave-$(VERSION)-speaker.elf
+endif
 DEPS ?= $(CURDIR)/.deps/install
 OPENSSL ?= $(PS5_OPENSSL)
-WAVE_SRC := src/player/wave.c src/player/wave_log.c src/third_party/cJSON.c
+WAVE_SRC := src/player/wave_vi.c src/player/wave_source.c src/player/wave.c src/player/wave_log.c src/third_party/cJSON.c
 WAVE_LIBS := $(DEPS)/lib/libcurl.a $(OPENSSL)/lib/libssl.a $(OPENSSL)/lib/libcrypto.a
 .DEFAULT_GOAL := all
 .PHONY: all check
@@ -43,7 +53,11 @@ $(OUT): Makefile $(wildcard src/player/*.h src/third_party/*.h src/svc/*.h) src/
 
 check: src/player/wave_assets.h
 	python3 scripts/check-radio-state.py
+	python3 scripts/check-native.py
+	python3 scripts/check-wheel.py
 	python3 scripts/check-station-gate.py
+	python3 scripts/check-source.py
+	python3 scripts/check-vi.py
 	python3 scripts/check-audio.py
 	python3 scripts/check-playback.py
 	python3 scripts/check-core.py

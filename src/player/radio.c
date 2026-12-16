@@ -1187,12 +1187,25 @@ static void apply_pause(void) {
     }
 }
 static void apply_mode(void) {
+    /* Require two consecutive samples to start. Mute on the first invalid one. */
+    static int candidate;
+    int selected = g_game_ok && g_inveh == 1 && game_poll_custom() == 1;
 #ifdef WAVE_NATIVE
-    g_auto_pause = 0;
-#else
-    g_custom_active = g_game_ok && g_inveh == 1 && game_poll_custom() == 1;
-    g_auto_pause = !g_custom_active;
+    if (g_game_ok && g_inveh == 0 && g_custom_active)
+        selected = game_previous_radio();
 #endif
+    if (candidate && !selected && !g_custom_active)
+        L("Custom transient ignored vehicle=%d", g_inveh);
+    g_custom_active = candidate && selected;
+    candidate = selected;
+#ifdef WAVE_NATIVE
+    if (g_game_ok) {
+        int route = game_native_route(g_custom_active);
+        if (route < 0) g_svc_lost=-1;
+        if (route <= 0) g_custom_active=0;
+    }
+#endif
+    g_auto_pause = !g_custom_active;
     apply_pause();
 }
 static double g_readd_t;
@@ -1200,10 +1213,11 @@ static int g_reload_pending;
 static int poll_game(void) {
     double t = now_s();
     static double pad_time;
-    if (g_custom_active && t - pad_time >= 0.04) {
+    if (g_custom_active && g_inveh == 1 && t - pad_time >= 0.04) {
         pad_time = t;
-        if (game_poll_pad() && game_poll_custom() == 1) {
-            wave_log(WL_INFO, "Custom next source=DualSense");
+        int input = game_poll_pad();
+        if (input && game_in_vehicle() == 1 && game_poll_custom() == 1) {
+            wave_log(WL_INFO, "Custom next source=%s", input == 2 ? "wheel-R2" : "L3-right");
             return C_NEXT;
         }
     }
@@ -1213,26 +1227,26 @@ static int poll_game(void) {
 
     if (g_reload_pending) { g_reload_pending = 0; return C_RELOAD; }
 
-#ifdef WAVE_NATIVE
-    if (g_game_ok && t - g_vpoll >= 1.0) {
-        g_vpoll = t;
-        if (!game_alive()) return C_STOP;
-    }
-#else
     if (g_game_ok && t - g_vpoll >= 0.125) {
         g_vpoll = t;
         if (!game_alive()) {
             L("game process died — stopping playback");
             return C_STOP;
         }
+        int previous_vehicle_state = g_inveh;
         int v = game_in_vehicle();
         if (v != g_inveh) {
             L("vehicle state=%d", v);
             ov_diag(v == 1 ? "veh:in" : v == 0 ? "veh:out" : "veh:unknown");
+            if (v != 1) game_clear_vehicle();
             g_inveh = v;
         }
         int was_custom = g_custom_active;
         apply_mode();
+        if (was_custom && g_custom_active && v == 1 && previous_vehicle_state == 0)
+            game_reset_pad();
+        if (was_custom && previous_vehicle_state == 1 && v == 0)
+            wave_log(WL_INFO, "vehicle exit same_radio=%d", g_custom_active);
         if (g_custom_active && !was_custom) {
             game_reset_pad();
             wave_log(WL_INFO, "Custom selected");
@@ -1247,9 +1261,16 @@ static int poll_game(void) {
           }
         }
     }
-
+#ifdef WAVE_NATIVE
+    if (g_svc_lost < 0) return C_STOP;
+    if (t - g_readd_t >= 5.0) {
+        g_readd_t = t;
+        if (!game_native_compatible()) {
+            wave_log(WL_ERROR, "native ownership changed, stopping playback");
+            return C_STOP;
+        }
+    }
 #endif
-
     if (!g_game_ok) { static int gk; if (!gk) { gk=1; ov_diag("game:NOT-ok"); } return C_NONE; }
     { static int gk2; if (!gk2) { gk2=1; ov_diag("game:ok-poll"); } }
 
@@ -1522,6 +1543,10 @@ static int wait_room(void) {
             if (g_svc_lost <= 3)
                 L("ping failed (svc_lost=%d)", g_svc_lost);
 #ifdef WAVE_NATIVE
+            if (g_svc_lost>=100) {
+                wave_log(WL_ERROR,"native output unavailable for 10 seconds, stopping");
+                return C_STOP;
+            }
             usleep(100000); continue;
 #else
             if (g_svc_lost >= 5) {
@@ -1739,7 +1764,6 @@ int main(void) {
     g_log = fopen(DIR_ "/radio.log", "w");
     g_start_time = now_s();
     L("My Wave " WAVE_VERSION " build=" WAVE_BUILD_ID);
-    notify("My Wave " WAVE_VERSION " — waiting for GTA VI");
 
     g_logsock = socket(AF_INET, SOCK_DGRAM, 0);
     { int one = 1; setsockopt(g_logsock, SOL_SOCKET, 0x0004/*SO_REUSEADDR*/, &one, sizeof one);
@@ -1749,7 +1773,7 @@ int main(void) {
       if (bind(g_logsock, (struct sockaddr *)&la, sizeof la)) { L("log relay port 9137 busy"); close(g_logsock); g_logsock = -1; } }
 
     if (wave_init()) { notify("My Wave: web server failed"); return 1; }
-    notify("My Wave web: http://<PS5-IP>:%u", wave_web_port());
+    notify("My Wave " WAVE_VERSION " | web: http://<PS5-IP>:%u", wave_web_port());
     load_settings();
     if (g_volume < 0 || g_volume > 100) g_volume = 35;
     wave_set_volume(g_volume);
@@ -1775,10 +1799,31 @@ int main(void) {
     /* Wave tracks are transient and are never scanned into the local library. */
 
     // Wait for GTA VI before starting the service.
-    L("waiting for GTA VI...");
+    int conflict_retries = 0;
     for (;;) {
         int game_status = game_init(L);
         if (game_status == 0) { wave_log(WL_INFO, "game process attached VI-Patch=%d", game_coexist_info() & 1); break; }
+        if (game_status == GAME_EXTERNAL_RADIO) {
+            wave_use_source();
+            int folder = wave_vi_detect();
+            wave_log(WL_INFO, "VI-Patch radio detected folder=%d", folder);
+            if (folder == 2) {
+                notify("My Wave: station installed. Restart GTA and VI-Patch radio, then load My Wave again.");
+                wave_shutdown();
+                return 0;
+            }
+            if (folder) notify("My Wave: select My Wave in VI-Patch radio");
+            else notify("My Wave: waiting for local MP3 stream request");
+            int result = folder ? wave_vi_run() : wave_source_run();
+            if (result) notify("My Wave: external radio failed, check wave.log");
+            wave_shutdown();
+            return result;
+        }
+        /* The two lock sockets can appear a few seconds apart. */
+        if (game_status == -3 && conflict_retries++ < 10) {
+            usleep(500000);
+            continue;
+        }
         if (game_status < -1) wave_log(WL_ERROR, "game compatibility check failed code=%d", game_status);
 #ifdef WAVE_UNIFIED
         if (game_status == -4) { notify("My Wave: stop the previous radio player"); wave_shutdown(); return 1; }
@@ -1818,7 +1863,12 @@ int main(void) {
         if (added == -2 || retry == 29) {
             wave_log(WL_ERROR, "Custom setup failed code=%d attempt=%d", added, retry + 1);
             notify(added == -2 ? "My Wave: Custom radio conflict" : "My Wave: radio wheel unavailable");
-            vr_stop_service(); wave_shutdown(); return 1;
+#ifdef WAVE_NATIVE
+            game_cleanup_caves();
+#else
+            vr_stop_service();
+#endif
+            wave_shutdown(); return 1;
         }
         usleep(2000000);
     }
@@ -1828,7 +1878,11 @@ int main(void) {
         if (co & 1) L("game: coexistence — VI-Patch detected, its radio disabled");
         L("game: radio wheel + caves installed");
         game_dump_stations();
+#ifdef WAVE_NATIVE
+        notify("My Wave: Thrillbilly Mud Club Radio | R2 in wheel");
+#else
         notify("My Wave: Custom | L3 + Right = next");
+#endif
     } else {
 #ifdef WAVE_NATIVE
         notify("My Wave: native mixer installation failed"); game_cleanup_caves(); wave_shutdown(); return 1;

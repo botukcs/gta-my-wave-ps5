@@ -2,6 +2,7 @@
 // silent cave, radio-off cave, name capture, now-playing in wheel, L3+Dpad combos,
 // radio list re-add.  Ported from VI-Patch radiocustom.c + vi_radio.c + vipatch.c
 // (PPSA38500 v01.002.001 / v01.002.002).
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,7 @@
 #define O_WHEEL     0x964u
 #define O_CHANGE    0x978u
 #define O_CUR       0xF68u
+#define O_EMITTER   0xF90u
 #define O_VEH       0xF98u
 #define O_RADIO_ON  0x1008u
 #define ST_ASSET    0x368u
@@ -100,6 +102,7 @@ static void game_ui_entry(void);
 static void game_cap_install(void);
 static void pad_dmap_resolve(void);
 #ifdef WAVE_NATIVE
+static int native_select(int enabled);
 static int native_add(void);
 static int native_install(void);
 static void native_cleanup(void);
@@ -265,12 +268,23 @@ int game_alive(void) {
     return grd(g_base, &v, 4) && v != 0;
 }
 
-static int port_busy(int port) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 1;
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int busy = bind(s, (struct sockaddr *)&a, sizeof a) != 0;
-    close(s); return busy;
+/* Probe errors must never be treated as evidence of another player. */
+static int port_state(int port) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int status = bind(s, (struct sockaddr *)&a, sizeof a) == 0 ? 0 :
+                 (errno == EADDRINUSE ? 1 : -1);
+    close(s);
+    return status;
+}
+static int port_busy(int port) { return port_state(port) != 0; }
+
+static int external_radio(void) {
+    return port_state(47991) == 1 && port_state(9118) == 1;
 }
 
 // Only share VI-Patch sessions with its own Custom radio explicitly disabled.
@@ -293,7 +307,9 @@ static int radio_disabled(FILE *config) {
 }
 static int radio_compatible(void) {
     if (port_busy(9118)) return 0;
-    if (!port_busy(47991)) return 1;
+    int vi = port_state(47991);
+    if (vi < 0) return 0;
+    if (!vi) return 1;
     FILE *f = fopen("/data/vi-patch/vipatch.txt", "r");
     if (!f) return 0;
     int ok = radio_disabled(f);
@@ -313,6 +329,7 @@ int game_init(game_log_fn log) {
         return -2;
     }
 #endif
+    if (external_radio()) return GAME_EXTERNAL_RADIO;
 #ifdef WAVE_NATIVE
     g_cr3 = proc_cr3(g_pid);
     if (!g_cr3 || !g_dmap) { L("native: process memory access not ready"); return -1; }
@@ -955,6 +972,7 @@ int game_station_is_custom(void) {
 void game_cleanup_caves(void) {
 #ifdef WAVE_NATIVE
     native_cleanup();
+    return;
 #endif
     if (g_pid < 0 || !g_cr3) return;
     if (!radio_compatible() || !radio_regions_available() || rq(g_clone + ST_ASSET) != g_clone + AS_OFF) { L("radio regions changed, skipping cleanup"); return; }
@@ -984,25 +1002,101 @@ void game_cleanup_caves(void) {
 
 // ---- poll: D3 logic - is Custom the active station? ----
 
+#ifdef WAVE_NATIVE
+/* Resolve the player vehicle, not the first car playing the same station.
+ * Based on the radio object's vehicle lookup described by VI-Patch. */
+static uint64_t last_key, last_source;
+static uint64_t active_car_source(uint64_t station, uint64_t key) {
+    uint32_t size = rdw(g_obj + O_MAPN);
+    uint64_t map = rq(g_obj + O_MAPB);
+    if (!key || !map || !size || size>4096 || (size & (size-1))) return 0;
+    for (unsigned probe=0; probe<size && probe<8; probe++) {
+        struct { uint8_t tag[16]; struct { uint64_t key, source; } item[16]; } bucket;
+        unsigned row=((key>>7)+probe)&(size-1);
+        if (rd(map+row*sizeof bucket,&bucket,sizeof bucket)) return 0;
+        int empty=0;
+        for (unsigned i=0;i<16;i++) {
+            if (bucket.tag[i]==0x80) empty=1;
+            if (bucket.tag[i]!=(key&127) || bucket.item[i].key!=key) continue;
+            uint64_t source=bucket.item[i].source;
+            uint8_t on=0;
+            if (!source || rq(source+E_ST)!=station || rd(source+E_ON,&on,1) || on!=1) return 0;
+            return source;
+        }
+        if (empty) break;
+    }
+    return 0;
+}
+static int player_radio_matches(uint64_t station) {
+    uint64_t ped = rq(g_base + RVA_PED);
+    uint64_t vehicle = ped ? rq(ped + 0x20) : 0;
+    last_key = vehicle ? rq(vehicle + 0x60) : 0;
+    last_source = active_car_source(station, last_key);
+    return last_source != 0;
+}
+
+/* Once on foot, never adopt a new emitter. Let the game apply distance
+ * attenuation while the exact same vehicle radio is still playing. */
+int game_previous_radio(void) {
+    if (last_source && rq(g_base+OBJ_RVA)==g_obj &&
+        active_car_source(g_clone,last_key)==last_source) return 1;
+    last_key=last_source=0;
+    return 0;
+}
+int game_native_route(int active) {
+    if (!active) last_source=last_key=0;
+    return native_select(active);
+}
+#endif
+
+static uint64_t confirmed_vehicle;
+void game_clear_vehicle(void) { confirmed_vehicle = 0; }
+
 int game_poll_custom(void) {
+    uint64_t last_vehicle = confirmed_vehicle;
+    confirmed_vehicle = 0;
     if (g_pid < 0 || !g_obj || !g_clone) return -1;
 
 #ifndef WAVE_UNIFIED
     game_cap_poll();
 #endif
 
-    uint64_t root = 0, veh = 0, f68 = 0;
-    uint8_t on = 0;
+    uint64_t root, veh, f68, emitter;
+    uint8_t sample[O_RADIO_ON - O_CUR + 1];
     if (rd(g_base + OBJ_RVA, &root, sizeof root) || root != g_obj ||
-        rd(g_obj + O_VEH, &veh, sizeof veh) ||
-        rd(g_obj + O_CUR, &f68, sizeof f68) ||
-        rd(g_obj + O_RADIO_ON, &on, sizeof on)) return -1;
+        rd(g_obj + O_CUR, sample, sizeof sample)) return -1;
+    memcpy(&f68, sample, sizeof f68);
+    memcpy(&veh, sample + (O_VEH - O_CUR), sizeof veh);
+    memcpy(&emitter, sample + (O_EMITTER - O_CUR), sizeof emitter);
+    uint8_t on = sample[O_RADIO_ON - O_CUR];
 
+    static int previous = -1;
+    static uint64_t previous_vehicle;
+    int state = (on << 4) | (!!emitter << 3) | (!!veh << 2) | (!!f68 << 1) | (f68 == g_clone);
+    if (previous != state || previous_vehicle != veh) {
+        L("radio state vehicle=%d emitter=%d changed=%d station=%d custom=%d on=%u",
+          !!veh, !!emitter, previous_vehicle != veh, !!f68, f68 == g_clone, (unsigned)on);
+        previous = state;
+        previous_vehicle = veh;
+    }
     if (!f68) return -1;
 
-    int is_custom = (f68 == g_clone && veh && on == 1);
-
+    /* Confirm a live vehicle radio before muting the stock voice. The game
+       may clear its emitter once we silence it. Never carry proof to another car. */
+    int is_custom = f68 == g_clone && veh && on == 1 && (emitter || last_vehicle == veh);
+#ifdef WAVE_NATIVE
+    /* The native station is game-owned. Require a live radio in this car. */
+    static int last_match=-1;
+    int match=is_custom && emitter && player_radio_matches(g_clone);
+    if (last_match!=match) {
+        L("native vehicle source match=%d radio=%u emitter=%d",match,(unsigned)on,!!emitter);
+        last_match=match;
+    }
+    is_custom=match;
+#else
     if (is_custom && rq(g_clone + ST_ASSET) != g_clone + AS_OFF) return -1;
+#endif
+    if (is_custom) confirmed_vehicle = veh;
 
     if (is_custom && g_offcave_installed) {
         /* Bound the full table walk to once a second while Custom stays active. */
@@ -1096,12 +1190,22 @@ static int skip_edge(uint32_t held) {
     g_pad_last = held;
     return !(before & 0x2000u) && (held & 0xFFFCu) == 0x2200u;
 }
+#include "wave_wheel.h"
 int game_poll_pad(void) {
     uint32_t held;
-    if (g_pid < 0 || rd(g_base + PAD0_HELD, &held, sizeof held)) return 0;
-    return skip_edge(held);
+    if (g_pid < 0 || rd(g_base + PAD0_HELD, &held, sizeof held)) {
+        game_reset_pad();
+        return 0;
+    }
+    int combo = skip_edge(held);
+    int wheel = wave_wheel_press(held, pad_ms());
+    return wheel ? 2 : combo;
 }
-void game_reset_pad(void) { g_pad_last = 0x2000u; }
+void game_reset_pad(void) {
+    g_pad_last = 0x2000u;
+    wheel_armed = 0;
+    wheel_ready = 0;
+}
 
 // ---- Menu pad polling ----
 // Game internal pad bits (PPSA38500):

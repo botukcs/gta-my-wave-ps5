@@ -1,7 +1,10 @@
 *.elf
 !release/gta-my-wave-1.0.0.elf
 !release/gta-my-wave-1.0.1.elf
+!release/gta-my-wave-1.0.2.elf
 *.o
+src/radioinject/native.bin
+src/player/native_cave.h
 *.d
 .deps/
 .api-reference/
@@ -11,5 +14,6 @@ src/player/wave_assets.h
 wave-token.json
 wave-token.json.tmp
 *.mp3.tmp
+release/my-wave-vi-station.zip
 web-code.txt
 __pycache__/
